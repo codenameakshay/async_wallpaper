@@ -8,10 +8,12 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.FileUtils
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
+import android.system.Os
 import android.util.Log
 import android.view.MotionEvent
 import android.view.Surface
@@ -24,8 +26,11 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -53,6 +58,12 @@ sealed interface GlTextureSource {
       get() = value.size
 
     fun copyBytes(): ByteArray = value.copyOf()
+
+    internal fun writeTo(output: OutputStream) {
+      output.write(value)
+    }
+
+    internal fun sha256Hex(): String = sha256HexOf(value)
   }
 }
 
@@ -123,7 +134,7 @@ private fun readBoundedTextureBytes(input: InputStream): ByteArray {
   return output.toByteArray()
 }
 
-private const val TEXTURE_READ_BUFFER_SIZE = 8 * 1024
+private const val TEXTURE_READ_BUFFER_SIZE = 128 * 1024
 
 /**
  * Immutable runtime input for the GLES2 wallpaper renderer.
@@ -401,7 +412,8 @@ class OpenGlLiveWallpaper : WallpaperService() {
     private var loadedConfiguration = initialLoadedConfiguration
     private val configuration: OpenGlWallpaperConfiguration
       get() = loadedConfiguration.configuration
-    private var frameIntervalMillis = frameIntervalFor(initialLoadedConfiguration.configuration)
+    private var frameIntervalNanos = frameIntervalNanosFor(initialLoadedConfiguration.configuration)
+    private var nextFrameTargetNanos = 0L
     private val destroyed: Boolean
       get() = tiltLifecycle.destroyed
     private val visible: Boolean
@@ -411,6 +423,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
     private var attachedGeneration = -1L
     private var frameGeneration = 0L
     private var scheduledFrameGeneration: Long? = null
+    private var scheduledFrameImmediate = false
     private var fatalSurfaceGeneration: Long? = null
     private var renderer: GlRenderer? = null
     private var width = 1
@@ -419,6 +432,10 @@ class OpenGlLiveWallpaper : WallpaperService() {
     private var touchY = 0.5f
     private var offsetX = 0f
     private var offsetY = 0f
+    private val pendingTouchRaw = AtomicLong(0L)
+    private val touchDispatchQueued = AtomicBoolean(false)
+    private val pendingOffset = AtomicLong(0L)
+    private val offsetDispatchQueued = AtomicBoolean(false)
     private val frameState = GlRenderer.FrameState(0f, 1, 1, 0.5f, 0.5f, 0f, 0f)
     private var tiltSensor: TiltSensor? = null
     private val tiltLifecycle = TiltLifecycle { active ->
@@ -430,16 +447,44 @@ class OpenGlLiveWallpaper : WallpaperService() {
         tiltSensor?.tracker?.reset()
       }
     }
+    private val touchDispatchRunnable = Runnable {
+      touchDispatchQueued.set(false)
+      if (destroyed) {
+        return@Runnable
+      }
+      val packed = pendingTouchRaw.get()
+      touchX = (unpackFirst(packed) / width.toFloat()).coerceIn(0f, 1f)
+      touchY = (unpackSecond(packed) / height.toFloat()).coerceIn(0f, 1f)
+      if (renderer?.usesTouch != false) {
+        scheduleFrame(immediate = true)
+      }
+    }
+    private val offsetDispatchRunnable = Runnable {
+      offsetDispatchQueued.set(false)
+      if (destroyed) {
+        return@Runnable
+      }
+      val packed = pendingOffset.get()
+      offsetX = unpackFirst(packed).coerceIn(0f, 1f)
+      offsetY = unpackSecond(packed).coerceIn(0f, 1f)
+      if (renderer?.usesOffset != false) {
+        scheduleFrame(immediate = true)
+      }
+    }
     private val frameRunnable = Runnable {
       val generation = scheduledFrameGeneration
       if (scheduledFrameGeneration == generation) {
         scheduledFrameGeneration = null
+        scheduledFrameImmediate = false
       }
       if (destroyed || generation == null || generation != frameGeneration || !canRender()) {
         return@Runnable
       }
       drawFrame()
-      scheduleFrame()
+      val activeRenderer = renderer
+      if (activeRenderer == null || activeRenderer.usesTime || activeRenderer.usesTilt) {
+        scheduleFrame(immediate = false)
+      }
     }
 
     fun surfaceCreated(newSurface: Surface) {
@@ -506,24 +551,20 @@ class OpenGlLiveWallpaper : WallpaperService() {
     }
 
     fun offsetsChanged(newOffsetX: Float, newOffsetY: Float) {
-      handler.post {
-        if (destroyed) {
-          return@post
+      pendingOffset.set(packFloats(newOffsetX, newOffsetY))
+      if (offsetDispatchQueued.compareAndSet(false, true)) {
+        if (!handler.post(offsetDispatchRunnable)) {
+          offsetDispatchQueued.set(false)
         }
-        offsetX = newOffsetX.coerceIn(0f, 1f)
-        offsetY = newOffsetY.coerceIn(0f, 1f)
-        scheduleFrame(immediate = true)
       }
     }
 
     fun touchChanged(x: Float, y: Float) {
-      handler.post {
-        if (destroyed) {
-          return@post
+      pendingTouchRaw.set(packFloats(x, y))
+      if (touchDispatchQueued.compareAndSet(false, true)) {
+        if (!handler.post(touchDispatchRunnable)) {
+          touchDispatchQueued.set(false)
         }
-        touchX = (x / width.toFloat()).coerceIn(0f, 1f)
-        touchY = (y / height.toFloat()).coerceIn(0f, 1f)
-        scheduleFrame(immediate = true)
       }
     }
 
@@ -539,7 +580,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
         renderer = null
         val previousConfiguration = loadedConfiguration
         loadedConfiguration = newConfiguration
-        frameIntervalMillis = frameIntervalFor(newConfiguration.configuration)
+        frameIntervalNanos = frameIntervalNanosFor(newConfiguration.configuration)
         previousConfiguration.close()
         attachedGeneration = -1L
         fatalSurfaceGeneration = null
@@ -578,10 +619,27 @@ class OpenGlLiveWallpaper : WallpaperService() {
       }
       val generation = frameGeneration
       if (scheduledFrameGeneration == generation) {
-        return
+        if (!immediate || scheduledFrameImmediate) {
+          return
+        }
+        handler.removeCallbacks(frameRunnable)
       }
       scheduledFrameGeneration = generation
-      handler.postDelayed(frameRunnable, if (immediate) 0L else frameIntervalMillis)
+      scheduledFrameImmediate = immediate
+      val nowNanos = SystemClock.elapsedRealtimeNanos()
+      if (immediate) {
+        nextFrameTargetNanos = nowNanos
+        handler.post(frameRunnable)
+        return
+      }
+      val candidateTarget = nextFrameTargetNanos + frameIntervalNanos
+      nextFrameTargetNanos = if (candidateTarget <= nowNanos) nowNanos else candidateTarget
+      val delayMillis = ((nextFrameTargetNanos - nowNanos) + 500_000L) / 1_000_000L
+      if (delayMillis <= 0L) {
+        handler.post(frameRunnable)
+      } else {
+        handler.postDelayed(frameRunnable, delayMillis)
+      }
     }
 
     private fun drawFrame() {
@@ -671,6 +729,8 @@ class OpenGlLiveWallpaper : WallpaperService() {
     private fun invalidateScheduledFrame() {
       frameGeneration += 1L
       scheduledFrameGeneration = null
+      scheduledFrameImmediate = false
+      nextFrameTargetNanos = 0L
       handler.removeCallbacks(frameRunnable)
     }
 
@@ -680,6 +740,8 @@ class OpenGlLiveWallpaper : WallpaperService() {
       }
       tiltLifecycle.destroy()
       invalidateScheduledFrame()
+      handler.removeCallbacks(touchDispatchRunnable)
+      handler.removeCallbacks(offsetDispatchRunnable)
       runCatching { renderer?.release() }
       renderer = null
       loadedConfiguration.close()
@@ -689,16 +751,25 @@ class OpenGlLiveWallpaper : WallpaperService() {
 
     private companion object {
       private const val NANOS_PER_SECOND = 1_000_000_000.0
+      private const val NANOS_PER_SECOND_LONG = 1_000_000_000L
       private const val SHUTDOWN_WAIT_MILLIS = 1_000L
       private const val SURFACE_DESTROYED_WAIT_MILLIS = 1_000L
 
-      private fun frameIntervalFor(configuration: OpenGlWallpaperConfiguration): Long = max(
-        1L,
-        1_000L / configuration.frameRate.coerceIn(
+      private fun frameIntervalNanosFor(configuration: OpenGlWallpaperConfiguration): Long = max(
+        1_000_000L,
+        NANOS_PER_SECOND_LONG / configuration.frameRate.coerceIn(
           ShaderProgramValidator.MIN_FRAME_RATE.toInt(),
           ShaderProgramValidator.MAX_FRAME_RATE.toInt(),
         ),
       )
+
+      private fun packFloats(first: Float, second: Float): Long {
+        return (first.toRawBits().toLong() shl 32) or (second.toRawBits().toLong() and 0xFFFFFFFFL)
+      }
+
+      private fun unpackFirst(packed: Long): Float = Float.fromBits((packed ushr 32).toInt())
+
+      private fun unpackSecond(packed: Long): Float = Float.fromBits(packed.toInt())
     }
   }
 
@@ -730,7 +801,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
       if (validation is ShaderProgramValidator.Result.Invalid) {
         return OpenGlConfigurationStageResult.Rejected(validation.error)
       }
-      checkShaderOnDriver(context, configuration.fragmentShader)?.let { error ->
+      checkShaderOnDriver(configuration.fragmentShader)?.let { error ->
         return OpenGlConfigurationStageResult.Rejected(error)
       }
       return try {
@@ -762,25 +833,39 @@ class OpenGlLiveWallpaper : WallpaperService() {
     }
 
     /**
-     * Compiles and links [fragmentShader] in a pbuffer context on a short-lived thread. Returns the
-     * rejection for a shader the driver refuses. Returns null when the shader links, or when the
-     * check cannot run here (no EGL, a window-only config, or no answer within
-     * [SHADER_CHECK_TIMEOUT_MILLIS]); the render thread's own compile stays authoritative then.
+     * Compiles and links [fragmentShader] in a warm pbuffer context on an idle-evicted worker
+     * thread. Definitive compile/link outcomes are cached by SHA-256. Returns the rejection for a
+     * shader the driver refuses. Returns null when the shader links, or when the check cannot run
+     * here (no EGL, a window-only config, or no answer within [SHADER_CHECK_TIMEOUT_MILLIS]); the
+     * render thread's own compile stays authoritative then.
      */
     private fun checkShaderOnDriver(
-      context: Context,
       fragmentShader: String,
     ): ShaderProgramValidator.ValidationError? {
-      // A timed-out check outlives this call, so it must not hold an Activity context.
-      val appContext = context.applicationContext
-      val checked = runShaderCheck(shaderCheckRunning, SHADER_CHECK_TIMEOUT_MILLIS) {
-        GlRenderer(appContext, OpenGlWallpaperConfiguration(fragmentShader)).checkProgram()
-      }
-      return shaderCheckRejection(checked).also { rejection ->
-        if (rejection == null && checked !is GlRenderer.Result.Success) {
-          Log.w(TAG, "Skipped the driver shader check: $checked")
+      val cacheKey = sha256HexOf(fragmentShader)
+      synchronized(shaderCheckCacheLock) {
+        shaderCheckCache[cacheKey]
+      }?.let { cached ->
+        return when (cached) {
+          CachedDriverCheckResult.Passed -> null
+          is CachedDriverCheckResult.Rejected -> cached.error
         }
       }
+
+      val checked = warmShaderCheckWorker.check(fragmentShader, SHADER_CHECK_TIMEOUT_MILLIS)
+      val rejection = shaderCheckRejection(checked)
+      if (checked is GlRenderer.Result.Success) {
+        synchronized(shaderCheckCacheLock) {
+          shaderCheckCache[cacheKey] = CachedDriverCheckResult.Passed
+        }
+      } else if (rejection != null) {
+        synchronized(shaderCheckCacheLock) {
+          shaderCheckCache[cacheKey] = CachedDriverCheckResult.Rejected(rejection)
+        }
+      } else {
+        Log.w(TAG, "Skipped the driver shader check: $checked")
+      }
+      return rejection
     }
 
     /** Commits a staged configuration after its caller has passed the foreground/activity check. */
@@ -843,9 +928,129 @@ class OpenGlLiveWallpaper : WallpaperService() {
       context.startActivity(intent)
     }
 
+    private sealed class CachedDriverCheckResult {
+      data object Passed : CachedDriverCheckResult()
+      data class Rejected(val error: ShaderProgramValidator.ValidationError) : CachedDriverCheckResult()
+    }
+
     private const val OPENGL_ES2_VERSION = 0x0002_0000
     private const val SHADER_CHECK_TIMEOUT_MILLIS = 2_000L
+    private const val SHADER_CHECK_IDLE_TIMEOUT_MILLIS = 15_000L
+    private const val SHADER_CHECK_CACHE_MAX_ENTRIES = 64
     private val shaderCheckRunning = AtomicBoolean(false)
+    private val warmShaderCheckWorker = WarmShaderCheckWorker(
+      running = shaderCheckRunning,
+      idleTimeoutMillis = SHADER_CHECK_IDLE_TIMEOUT_MILLIS,
+    )
+    private val shaderCheckCacheLock = Any()
+    private val shaderCheckCache = object : LinkedHashMap<String, CachedDriverCheckResult>(
+      SHADER_CHECK_CACHE_MAX_ENTRIES + 1,
+      0.75f,
+      true,
+    ) {
+      override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<String, CachedDriverCheckResult>,
+      ): Boolean = size > SHADER_CHECK_CACHE_MAX_ENTRIES
+    }
+  }
+}
+
+/**
+ * Keeps a single 1x1 EGL pbuffer + compiled vertex shader warm on a dedicated daemon HandlerThread
+ * for [idleTimeoutMillis], releasing all EGL resources when idle. Uses [running] as the same
+ * hung-driver guard as [runShaderCheck]: a timed-out call blocks new driver checks until it returns.
+ */
+private class WarmShaderCheckWorker(
+  private val running: AtomicBoolean,
+  private val idleTimeoutMillis: Long,
+) {
+  private val workerLock = Any()
+  private var workerThread: HandlerThread? = null
+  private var workerHandler: Handler? = null
+  private var session: ShaderCheckSession? = null
+
+  private val idleReleaseRunnable = Runnable {
+    val activeSession: ShaderCheckSession?
+    val threadToQuit: HandlerThread?
+    synchronized(workerLock) {
+      if (running.get()) {
+        return@Runnable
+      }
+      activeSession = session
+      threadToQuit = workerThread
+      session = null
+      workerHandler = null
+      workerThread = null
+    }
+    runCatching { activeSession?.release() }
+    threadToQuit?.quitSafely()
+  }
+
+  fun check(fragmentShader: String, timeoutMillis: Long): GlRenderer.Result {
+    if (!running.compareAndSet(false, true)) {
+      return GlRenderer.Result.Failure(SHADER_CHECK_SKIPPED, "An earlier shader check is still running.")
+    }
+    val result = AtomicReference<GlRenderer.Result>()
+    val done = CountDownLatch(1)
+    val posted = try {
+      val (currentHandler, currentSession) = ensureWorker()
+      currentHandler.post {
+        try {
+          result.set(currentSession.check(fragmentShader))
+        } catch (error: Throwable) {
+          runCatching { currentSession.release() }
+          result.set(GlRenderer.Result.Failure(SHADER_CHECK_SKIPPED, "The shader check failed: $error"))
+        } finally {
+          synchronized(workerLock) {
+            if (workerHandler === currentHandler) {
+              currentHandler.removeCallbacks(idleReleaseRunnable)
+              currentHandler.postDelayed(idleReleaseRunnable, idleTimeoutMillis)
+            }
+          }
+          running.set(false)
+          done.countDown()
+        }
+      }
+    } catch (error: Throwable) {
+      running.set(false)
+      return GlRenderer.Result.Failure(SHADER_CHECK_SKIPPED, "The shader check could not start: $error")
+    }
+    if (!posted) {
+      running.set(false)
+      return GlRenderer.Result.Failure(SHADER_CHECK_SKIPPED, "The shader check could not be scheduled.")
+    }
+    val finished = try {
+      done.await(timeoutMillis, TimeUnit.MILLISECONDS)
+    } catch (error: InterruptedException) {
+      Thread.currentThread().interrupt()
+      false
+    }
+    return if (finished) {
+      result.get()
+        ?: GlRenderer.Result.Failure(SHADER_CHECK_SKIPPED, "The shader check returned no result.")
+    } else {
+      GlRenderer.Result.Failure(SHADER_CHECK_SKIPPED, "The shader check gave no result within $timeoutMillis ms.")
+    }
+  }
+
+  private fun ensureWorker(): Pair<Handler, ShaderCheckSession> = synchronized(workerLock) {
+    val existingThread = workerThread
+    val existingHandler = workerHandler
+    val existingSession = session
+    if (existingThread != null && existingThread.isAlive && existingHandler != null && existingSession != null) {
+      existingHandler.removeCallbacks(idleReleaseRunnable)
+      return@synchronized existingHandler to existingSession
+    }
+    val newThread = HandlerThread("AsyncWallpaper-ShaderCheck").apply {
+      isDaemon = true
+      start()
+    }
+    val newHandler = Handler(newThread.looper)
+    val newSession = ShaderCheckSession()
+    workerThread = newThread
+    workerHandler = newHandler
+    session = newSession
+    newHandler to newSession
   }
 }
 
@@ -946,9 +1151,14 @@ internal object OpenGlWallpaperConfigurationStore {
   private const val KEY_CONTENT_TAG = "content_tag"
   private const val KEY_SCREEN_WALLPAPER_ID = "wallpaper_id"
   private const val TEXTURE_DIRECTORY = "async_wallpaper_opengl"
+  private const val TEXTURE_BLOBS_DIRECTORY = "blobs"
   private const val TEXTURE_FILE_SUFFIX = ".texture"
+  private const val KEY_SCREEN_TEXTURE_DIRECTORY = "async_wallpaper.texture_directory"
+  private const val MAX_CACHED_UNREFERENCED_BLOBS = 32
   // Texture byte I/O stays outside this lock; preferences and generation membership share it.
   private val configurationLock = ReentrantLock()
+  // Serializes blob installation, hardlinking, and unreferenced blob pruning inside blobs/.
+  private val blobLock = Any()
 
   fun load(context: Context): LoadedOpenGlConfiguration = load(
     context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE),
@@ -1037,6 +1247,17 @@ internal object OpenGlWallpaperConfigurationStore {
     content: LiveScreenContent,
   ) =
     configurationLock.withLock {
+      if (wallpaperIds.isEmpty()) {
+        return@withLock
+      }
+      val existing = screenRecords(preferences)
+      val unchanged = wallpaperIds.all { (screen, wallpaperId) ->
+        val record = existing[screen]
+        record != null && record.wallpaperId == wallpaperId && record.content == content
+      }
+      if (unchanged) {
+        return@withLock
+      }
       val editor = preferences.edit()
       wallpaperIds.forEach { (screen, wallpaperId) ->
         val prefix = screenPrefix(screen)
@@ -1049,7 +1270,7 @@ internal object OpenGlWallpaperConfigurationStore {
           }
         }
       }
-      editor.commit()
+      editor.apply()
     }
 
   fun screenRecords(context: Context): Map<LiveScreen, LiveScreenRecord> = configurationLock.withLock {
@@ -1073,8 +1294,15 @@ internal object OpenGlWallpaperConfigurationStore {
   private fun recordedScreenDirectories(
     preferences: android.content.SharedPreferences,
     rootDirectory: File,
-  ): Set<File> = screenRecords(preferences).values.mapNotNullTo(HashSet()) { record ->
-    record.content.textureDirectory?.let { name -> File(rootDirectory, name) }
+  ): Set<File> {
+    val directories = HashSet<File>(LiveScreen.entries.size)
+    for (screen in LiveScreen.entries) {
+      val name = preferences.getString("${screenPrefix(screen)}$KEY_SCREEN_TEXTURE_DIRECTORY", null)
+      if (name != null && LiveScreenContent.isGenerationDirectoryName(name)) {
+        directories += File(rootDirectory, name)
+      }
+    }
+    return directories
   }
 
   private fun putOrRemove(editor: android.content.SharedPreferences.Editor, key: String, value: String?) {
@@ -1108,6 +1336,10 @@ internal object OpenGlWallpaperConfigurationStore {
     if (!rootDirectory.isDirectory) {
       throw IOException("OpenGL texture storage is not a directory.")
     }
+    val blobsDirectory = File(rootDirectory, TEXTURE_BLOBS_DIRECTORY)
+    if (!blobsDirectory.isDirectory && !blobsDirectory.mkdirs() && !blobsDirectory.isDirectory) {
+      throw IOException("Unable to create the OpenGL texture blob cache.")
+    }
     val generationDirectory = File(
       rootDirectory,
       "$OPEN_GL_CONFIGURATION_DIRECTORY_PREFIX${UUID.randomUUID()}",
@@ -1115,13 +1347,8 @@ internal object OpenGlWallpaperConfigurationStore {
     try {
       createStagedGeneration(generationDirectory)
       val persistedTextures = configuration.textures.mapIndexed { index, source ->
-        val bytes = readSource(context, source)
         val destination = File(generationDirectory, "$index$TEXTURE_FILE_SUFFIX")
-        FileOutputStream(destination).use { output ->
-          output.write(bytes)
-          output.flush()
-          output.fd.sync()
-        }
+        stageTextureSource(context, source, blobsDirectory, destination)
         destination.absolutePath
       }
       return OpenGlPreparedConfiguration(
@@ -1277,12 +1504,246 @@ internal object OpenGlWallpaperConfigurationStore {
   }
 
   @Throws(IOException::class, TextureStorageException::class)
-  private fun readSource(context: Context, source: GlTextureSource): ByteArray {
-    return try {
-      source.readBoundedBytes(context)
+  private fun stageTextureSource(
+    context: Context,
+    source: GlTextureSource,
+    blobsDirectory: File,
+    destination: File,
+  ) {
+    when (source) {
+      is GlTextureSource.Bytes -> stageBytesTexture(source, blobsDirectory, destination)
+      is GlTextureSource.FilePath -> stageFileTexture(source, blobsDirectory, destination)
+      is GlTextureSource.ContentUri -> stageContentUriTexture(context, source, blobsDirectory, destination)
+    }
+  }
+
+  @Throws(IOException::class, TextureStorageException::class)
+  private fun stageBytesTexture(
+    source: GlTextureSource.Bytes,
+    blobsDirectory: File,
+    destination: File,
+  ) {
+    val size = source.byteCount.toLong()
+    if (size > ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES) {
+      throw TextureStorageException("Texture source exceeds the configured byte limit.")
+    }
+    val hashHex = source.sha256Hex()
+    val blobFile = File(blobsDirectory, "$hashHex$TEXTURE_FILE_SUFFIX")
+    if (tryLinkExistingBlob(blobFile, size, destination)) {
+      return
+    }
+    val tempFile = File(blobsDirectory, ".tmp-${UUID.randomUUID()}")
+    try {
+      FileOutputStream(tempFile).use { output ->
+        source.writeTo(output)
+        output.flush()
+        output.channel.force(false)
+      }
+      installBlobAndLink(tempFile, blobFile, size, destination, blobsDirectory)
+    } finally {
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
+  }
+
+  @Throws(IOException::class, TextureStorageException::class)
+  private fun stageFileTexture(
+    source: GlTextureSource.FilePath,
+    blobsDirectory: File,
+    destination: File,
+  ) {
+    val sourceFile = File(source.path)
+    if (!sourceFile.isFile || !sourceFile.canRead()) {
+      throw TextureStorageException("Texture file is unavailable.")
+    }
+    if (sourceFile.length() > ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES) {
+      throw TextureStorageException("Texture file exceeds the configured byte limit.")
+    }
+    val (hashHex, size) = try {
+      hashBoundedFile(sourceFile)
     } catch (error: IOException) {
       throw TextureStorageException(error.message ?: "Unable to read a texture source.")
     }
+    val blobFile = File(blobsDirectory, "$hashHex$TEXTURE_FILE_SUFFIX")
+    if (tryLinkExistingBlob(blobFile, size, destination)) {
+      return
+    }
+    val tempFile = File(blobsDirectory, ".tmp-${UUID.randomUUID()}")
+    try {
+      val (copiedHash, copiedSize) = streamBoundedToFile(
+        openInput = { FileInputStream(sourceFile) },
+        destination = tempFile,
+        blobsDirectory = blobsDirectory,
+      )
+      val finalBlob = File(blobsDirectory, "$copiedHash$TEXTURE_FILE_SUFFIX")
+      installBlobAndLink(tempFile, finalBlob, copiedSize, destination, blobsDirectory)
+    } finally {
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
+  }
+
+  @Throws(IOException::class, TextureStorageException::class)
+  private fun stageContentUriTexture(
+    context: Context,
+    source: GlTextureSource.ContentUri,
+    blobsDirectory: File,
+    destination: File,
+  ) {
+    val parsedUri = source.uri.toUri()
+    if (!parsedUri.scheme.equals("content", ignoreCase = true) || parsedUri.authority.isNullOrBlank()) {
+      throw TextureStorageException("Texture URI must be a readable content URI.")
+    }
+    val tempFile = File(blobsDirectory, ".tmp-${UUID.randomUUID()}")
+    try {
+      val (hashHex, size) = streamBoundedToFile(
+        openInput = {
+          context.contentResolver.openInputStream(parsedUri)
+            ?: throw TextureStorageException("Texture content URI could not be opened.")
+        },
+        destination = tempFile,
+        blobsDirectory = blobsDirectory,
+      )
+      val blobFile = File(blobsDirectory, "$hashHex$TEXTURE_FILE_SUFFIX")
+      installBlobAndLink(tempFile, blobFile, size, destination, blobsDirectory)
+    } finally {
+      if (tempFile.exists()) {
+        tempFile.delete()
+      }
+    }
+  }
+
+  @Throws(IOException::class, TextureStorageException::class)
+  private fun hashBoundedFile(sourceFile: File): Pair<String, Long> {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(TEXTURE_READ_BUFFER_SIZE)
+    var total = 0L
+    FileInputStream(sourceFile).use { input ->
+      while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        total += read.toLong()
+        if (total > ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES) {
+          throw TextureStorageException("Texture source exceeds the configured byte limit.")
+        }
+        digest.update(buffer, 0, read)
+      }
+    }
+    return bytesToHex(digest.digest()) to total
+  }
+
+  @Throws(IOException::class, TextureStorageException::class)
+  private fun streamBoundedToFile(
+    openInput: () -> InputStream,
+    destination: File,
+    blobsDirectory: File,
+  ): Pair<String, Long> {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(TEXTURE_READ_BUFFER_SIZE)
+    var total = 0L
+    val input = try {
+      openInput()
+    } catch (error: TextureStorageException) {
+      throw error
+    } catch (error: IOException) {
+      throw TextureStorageException(error.message ?: "Unable to read a texture source.")
+    }
+    input.use { stream ->
+      FileOutputStream(destination).use { output ->
+        while (true) {
+          val read = try {
+            stream.read(buffer)
+          } catch (error: IOException) {
+            throw TextureStorageException(error.message ?: "Unable to read a texture source.")
+          }
+          if (read < 0) break
+          total += read.toLong()
+          if (total > ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES) {
+            throw TextureStorageException("Texture source exceeds the configured byte limit.")
+          }
+          digest.update(buffer, 0, read)
+          output.write(buffer, 0, read)
+        }
+        val hashHex = bytesToHex(digest.digest())
+        val existingBlob = File(blobsDirectory, "$hashHex$TEXTURE_FILE_SUFFIX")
+        if (!existingBlob.isFile || existingBlob.length() != total) {
+          output.flush()
+          output.channel.force(false)
+        }
+        return hashHex to total
+      }
+    }
+  }
+
+  private fun tryLinkExistingBlob(blobFile: File, expectedSize: Long, destination: File): Boolean {
+    synchronized(blobLock) {
+      if (!blobFile.isFile || blobFile.length() != expectedSize) {
+        return false
+      }
+      linkOrCopyTexture(blobFile, destination)
+      return true
+    }
+  }
+
+  private fun installBlobAndLink(
+    tempFile: File,
+    blobFile: File,
+    expectedSize: Long,
+    destination: File,
+    blobsDirectory: File,
+  ) {
+    synchronized(blobLock) {
+      if (!blobFile.isFile || blobFile.length() != expectedSize) {
+        try {
+          Os.rename(tempFile.absolutePath, blobFile.absolutePath)
+        } catch (_: Throwable) {
+          if (!tempFile.renameTo(blobFile) && (!blobFile.isFile || blobFile.length() != expectedSize)) {
+            throw IOException("Unable to store the OpenGL texture blob.")
+          }
+        }
+      }
+      linkOrCopyTexture(blobFile, destination)
+      pruneUnreferencedBlobsLocked(blobsDirectory, keep = blobFile)
+    }
+  }
+
+  private fun linkOrCopyTexture(blobFile: File, destination: File) {
+    try {
+      Os.link(blobFile.absolutePath, destination.absolutePath)
+      return
+    } catch (_: Throwable) {
+      // Fall back to a fast copy if hardlinks are restricted on this filesystem.
+    }
+    FileInputStream(blobFile).use { input ->
+      FileOutputStream(destination).use { output ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          FileUtils.copy(input.fd, output.fd)
+        } else {
+          input.copyTo(output, bufferSize = TEXTURE_READ_BUFFER_SIZE)
+        }
+        output.channel.force(false)
+      }
+    }
+  }
+
+  private fun pruneUnreferencedBlobsLocked(blobsDirectory: File, keep: File) {
+    val blobs = blobsDirectory.listFiles { file ->
+      file.isFile && file.name.endsWith(TEXTURE_FILE_SUFFIX)
+    } ?: return
+    if (blobs.size <= MAX_CACHED_UNREFERENCED_BLOBS) {
+      return
+    }
+    val unreferenced = blobs.filter { file ->
+      file != keep && runCatching { Os.stat(file.absolutePath).st_nlink <= 1L }.getOrDefault(false)
+    }
+    if (unreferenced.size <= MAX_CACHED_UNREFERENCED_BLOBS) {
+      return
+    }
+    unreferenced.sortedBy { it.lastModified() }
+      .take(unreferenced.size - MAX_CACHED_UNREFERENCED_BLOBS)
+      .forEach { it.delete() }
   }
 
   private const val DEFAULT_FRAGMENT_SHADER = """
@@ -1302,6 +1763,27 @@ internal object OpenGlWallpaperConfigurationStore {
 }
 
 private class TextureStorageException(message: String) : IOException(message)
+
+private fun sha256HexOf(text: String): String = sha256HexOf(text.toByteArray(Charsets.UTF_8))
+
+private fun sha256HexOf(bytes: ByteArray): String {
+  val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+  return bytesToHex(digest)
+}
+
+private fun bytesToHex(bytes: ByteArray): String {
+  val chars = CharArray(bytes.size * 2)
+  for (index in bytes.indices) {
+    val value = bytes[index].toInt() and 0xFF
+    chars[index * 2] = SHA_HEX_DIGITS[value ushr 4]
+    chars[index * 2 + 1] = SHA_HEX_DIGITS[value and 0x0F]
+  }
+  return String(chars)
+}
+
+private val SHA_HEX_DIGITS = charArrayOf(
+  '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+)
 
 internal const val OPEN_GL_CONFIGURATION_DIRECTORY_PREFIX = "configuration-"
 

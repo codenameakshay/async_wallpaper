@@ -36,14 +36,18 @@ internal object WallpaperRotationScheduler {
   internal const val REASON_TIME_OF_DAY = "time_of_day"
   internal const val LEGACY_ALARM_GENERATION = 0L
 
-  fun schedulePeriodic(context: Context, intervalMinutes: Int): Operation {
+  fun schedulePeriodic(
+    context: Context,
+    intervalMinutes: Int,
+    generation: Long? = null,
+  ): Operation {
     return WorkManager.getInstance(context).enqueueUniquePeriodicWork(
       PERIODIC_WORK_NAME,
       ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE,
       rotationRequest(
         intervalMinutes,
         requiresCharging = false,
-        generation = WallpaperRotationStore(context).getGeneration(),
+        generation = generation ?: WallpaperRotationStore(context).getGeneration(),
       ),
     )
   }
@@ -56,14 +60,18 @@ internal object WallpaperRotationScheduler {
    * Rotates while the device is charging. Replaces the previous always-registered
    * `ACTION_POWER_CONNECTED` receiver, which required a persistent foreground service.
    */
-  fun scheduleCharging(context: Context, intervalMinutes: Int): Operation {
+  fun scheduleCharging(
+    context: Context,
+    intervalMinutes: Int,
+    generation: Long? = null,
+  ): Operation {
     return WorkManager.getInstance(context).enqueueUniquePeriodicWork(
       CHARGING_WORK_NAME,
       ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE,
       rotationRequest(
         intervalMinutes,
         requiresCharging = true,
-        generation = WallpaperRotationStore(context).getGeneration(),
+        generation = generation ?: WallpaperRotationStore(context).getGeneration(),
       ),
     )
   }
@@ -101,21 +109,22 @@ internal object WallpaperRotationScheduler {
       return listOf(cancelPeriodic(context), cancelCharging(context))
     }
 
+    val generation = store.getGeneration()
     val operations = mutableListOf<Operation>()
     if (config.enableIntervalTrigger) {
-      operations += schedulePeriodic(context, config.intervalMinutes)
+      operations += schedulePeriodic(context, config.intervalMinutes, generation)
       store.setNextRunEpochMs(System.currentTimeMillis() + config.intervalMinutes.toLong() * 60_000L)
     } else {
       operations += cancelPeriodic(context)
       store.setNextRunEpochMs(0L)
     }
     if (config.enableChargingTrigger) {
-      operations += scheduleCharging(context, config.intervalMinutes)
+      operations += scheduleCharging(context, config.intervalMinutes, generation)
     } else {
       operations += cancelCharging(context)
     }
     if (config.enableTimeOfDayTrigger) {
-      scheduleTimeOfDay(context, config.activeHoursStart)
+      scheduleTimeOfDay(context, config.activeHoursStart, generation = generation)
     } else {
       cancelTimeOfDay(context)
     }
@@ -129,8 +138,7 @@ internal object WallpaperRotationScheduler {
   /** Enqueues receiver work with enough identity to discard it after a config replacement. */
   fun enqueueReconciliation(context: Context, reason: String, expectedGeneration: Long? = null) {
     require(reason == REASON_BOOT || reason == REASON_CLOCK_CHANGE || reason == REASON_TIME_OF_DAY)
-    val store = WallpaperRotationStore(context)
-    val generation = expectedGeneration ?: store.getGeneration()
+    val generation = expectedGeneration ?: WallpaperRotationStore(context).getGeneration()
     val request = OneTimeWorkRequestBuilder<WallpaperRotationWorker>()
       .setInputData(
         Data.Builder()
@@ -151,7 +159,12 @@ internal object WallpaperRotationScheduler {
    * inexact so the plugin needs no exact-alarm special access; wallpaper rotation does not need
    * minute-level precision. [WallpaperTimeOfDayReceiver] re-arms it after each delivery.
    */
-  fun scheduleTimeOfDay(context: Context, startHour: Int, strictlyAfterNow: Boolean = false) {
+  fun scheduleTimeOfDay(
+    context: Context,
+    startHour: Int,
+    strictlyAfterNow: Boolean = false,
+    generation: Long? = null,
+  ) {
     alarmManager(context)?.setAndAllowWhileIdle(
       AlarmManager.RTC_WAKEUP,
       WallpaperRotationScheduleMath.nextStartOfWindowMillis(
@@ -159,7 +172,7 @@ internal object WallpaperRotationScheduler {
         nowMillis = System.currentTimeMillis(),
         strictlyAfterNow = strictlyAfterNow,
       ),
-      timeOfDayPendingIntent(context, WallpaperRotationStore(context).getGeneration()),
+      timeOfDayPendingIntent(context, generation ?: WallpaperRotationStore(context).getGeneration()),
     )
   }
 

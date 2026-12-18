@@ -4,6 +4,8 @@ import Photos
 import UIKit
 
 public class AsyncWallpaperPlugin: NSObject, FlutterPlugin, WallpaperApi {
+  private let downloadTransport = WallpaperDownloadTransport()
+
   public static func register(with registrar: FlutterPluginRegistrar) {
     let instance = AsyncWallpaperPlugin()
     WallpaperApiSetup.setUp(binaryMessenger: registrar.messenger(), api: instance)
@@ -107,23 +109,28 @@ public class AsyncWallpaperPlugin: NSObject, FlutterPlugin, WallpaperApi {
         return
       }
 
-      WallpaperDownloadTransport().download(from: remoteUrl) { result in
+      self.downloadTransport.download(from: remoteUrl) { result in
         guard case .success(let imageUrl) = result else {
           self.completeOnMain(.success(false), completion)
           return
         }
-        guard let photoUrl = WallpaperDownloadImage.prepareForPhotos(at: imageUrl) else {
-          try? FileManager.default.removeItem(at: imageUrl)
-          self.completeOnMain(.success(false), completion)
-          return
-        }
 
-        PHPhotoLibrary.shared().performChanges({
-          let creationRequest = PHAssetCreationRequest.forAsset()
-          creationRequest.addResource(with: .photo, fileURL: photoUrl, options: nil)
-        }) { saved, _ in
-          try? FileManager.default.removeItem(at: photoUrl)
-          self.completeOnMain(.success(saved), completion)
+        DispatchQueue.global(qos: .userInitiated).async {
+          guard let photoUrl = WallpaperDownloadImage.prepareForPhotos(at: imageUrl) else {
+            try? FileManager.default.removeItem(at: imageUrl)
+            self.completeOnMain(.success(false), completion)
+            return
+          }
+
+          PHPhotoLibrary.shared().performChanges({
+            let options = PHAssetResourceCreationOptions()
+            options.shouldMoveFile = true
+            let creationRequest = PHAssetCreationRequest.forAsset()
+            creationRequest.addResource(with: .photo, fileURL: photoUrl, options: options)
+          }) { saved, _ in
+            try? FileManager.default.removeItem(at: photoUrl)
+            self.completeOnMain(.success(saved), completion)
+          }
         }
       }
     }

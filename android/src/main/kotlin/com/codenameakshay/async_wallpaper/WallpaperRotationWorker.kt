@@ -3,43 +3,50 @@ package com.codenameakshay.async_wallpaper
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 internal class WallpaperRotationWorker(
   appContext: Context,
   params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
-  override suspend fun doWork(): Result {
-    try {
-      if (WallpaperRotationRunner.recoverPendingSchedules(applicationContext)) {
-        return Result.success()
-      }
-    } catch (_: Exception) {
-      // Keep the durable pending marker and retry recovery without advancing the playlist.
-      return Result.retry()
-    }
-
+  override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
     val storedGeneration = inputData.getLong(
       WallpaperRotationScheduler.INPUT_GENERATION_KEY,
       NO_GENERATION,
     ).takeUnless { it == NO_GENERATION }
     val generation = expectedRotationGeneration(storedGeneration)
     val reason = inputData.getString(WallpaperRotationScheduler.INPUT_REASON_KEY)
-    val succeeded = if (reason == null) {
-      WallpaperRotationRunner.runNext(applicationContext, generation) { !isStopped }
-    } else {
-      WallpaperRotationRunner.reconcile(
-        applicationContext,
-        reason,
-        generation,
-      ) { !isStopped }
-    }
-    return if (succeeded) {
-      Result.success()
-    } else {
-      // The configured interval, charging, and time-of-day triggers already own the retry cadence.
-      // Returning retry() here would also spin for permanent failures such as a deleted or
-      // unreadable playlist file, so fail the run and let the next scheduled trigger try again.
-      Result.failure()
+
+    WallpaperRotationCoordinator.withLock {
+      val store = WallpaperRotationStore(applicationContext)
+      try {
+        if (WallpaperRotationRunner.recoverPendingSchedulesLocked(applicationContext, store)) {
+          return@withLock Result.success()
+        }
+      } catch (_: Exception) {
+        // Keep the durable pending marker and retry recovery without advancing the playlist.
+        return@withLock Result.retry()
+      }
+
+      val succeeded = if (reason == null) {
+        WallpaperRotationRunner.runNextLocked(applicationContext, store, generation) { !isStopped }
+      } else {
+        WallpaperRotationRunner.reconcileLocked(
+          applicationContext,
+          store,
+          reason,
+          generation,
+        ) { !isStopped }
+      }
+      if (succeeded) {
+        Result.success()
+      } else {
+        // The configured interval, charging, and time-of-day triggers already own the retry cadence.
+        // Returning retry() here would also spin for permanent failures such as a deleted or
+        // unreadable playlist file, so fail the run and let the next scheduled trigger try again.
+        Result.failure()
+      }
     }
   }
 

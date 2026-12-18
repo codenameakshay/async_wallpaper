@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 
 /** Android-only capability probes shared by the structured wallpaper endpoints. */
 object AndroidCapabilities {
@@ -18,29 +19,87 @@ object AndroidCapabilities {
       get() = wallpaperSupported && settingAllowed
   }
 
+  private data class CachedSnapshot(
+    val timestampMs: Long,
+    val data: WallpaperCapabilitiesData,
+  )
+
+  private const val SNAPSHOT_TTL_MS = 2_000L
+  private const val OPENGL_ES2_VERSION = 0x20000
+
+  @Volatile
+  private var cachedSnapshot: CachedSnapshot? = null
+
+  @Volatile
+  private var cachedWallpaperSupported: Boolean? = null
+
+  @Volatile
+  private var cachedHasLiveWallpaperFeature: Boolean? = null
+
+  @Volatile
+  private var cachedReqGlEsVersion: Int? = null
+
+  @Volatile
+  private var cachedHasVideoService: Boolean? = null
+
+  @Volatile
+  private var cachedHasOpenGlService: Boolean? = null
+
+  @Volatile
+  private var cachedSupportsTilt: Boolean? = null
+
+  @Volatile
+  private var cachedPerScreenSupport: Boolean? = null
+
+  /** Clears all cached capability probes and the short-lived capability snapshot. */
+  fun clearCache() {
+    cachedSnapshot = null
+    cachedWallpaperSupported = null
+    cachedHasLiveWallpaperFeature = null
+    cachedReqGlEsVersion = null
+    cachedHasVideoService = null
+    cachedHasOpenGlService = null
+    cachedSupportsTilt = null
+    cachedPerScreenSupport = null
+  }
+
+  /** Returns the cached snapshot when still within its short TTL, without performing any IPC. */
+  internal fun cachedSnapshotIfFresh(): WallpaperCapabilitiesData? {
+    val existing = cachedSnapshot ?: return null
+    val now = SystemClock.elapsedRealtime()
+    return if (now - existing.timestampMs < SNAPSHOT_TTL_MS) existing.data else null
+  }
+
   fun snapshot(context: Context): WallpaperCapabilitiesData {
+    val now = SystemClock.elapsedRealtime()
+    val existing = cachedSnapshot
+    if (existing != null && now - existing.timestampMs < SNAPSHOT_TTL_MS) {
+      return existing.data
+    }
+
     val appContext = context.applicationContext
     val staticSupport = staticWallpaperSupport(appContext)
     val packageManager = appContext.packageManager
-    val hasLiveWallpaperFeature = packageManager.hasSystemFeature(PackageManager.FEATURE_LIVE_WALLPAPER)
+    val hasLiveFeature = hasLiveWallpaperFeature(packageManager)
     val canOpenLiveWallpaperFlow = resolves(
       packageManager,
       Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER),
     )
-    val hasVideoService = hasWallpaperService(appContext, VideoLiveWallpaper::class.java)
-    val hasOpenGlService = hasWallpaperService(appContext, OpenGlLiveWallpaper::class.java)
-    val supportsLive = hasLiveWallpaperFeature && canOpenLiveWallpaperFlow && hasVideoService
-    val supportsOpenGl = hasLiveWallpaperFeature && canOpenLiveWallpaperFlow && hasOpenGlService &&
-      OpenGlLiveWallpaper.isOpenGlEs2Supported(appContext)
+    val hasVideo = hasVideoService(appContext)
+    val hasOpenGl = hasOpenGlService(appContext)
+    val glEsVersion = reqGlEsVersion(appContext)
+    val supportsLive = hasLiveFeature && canOpenLiveWallpaperFlow && hasVideo
+    val supportsOpenGl = hasLiveFeature && canOpenLiveWallpaperFlow && hasOpenGl &&
+      glEsVersion >= OPENGL_ES2_VERSION
     val hasPicker = resolves(packageManager, Intent(Intent.ACTION_SET_WALLPAPER)) ||
       resolves(packageManager, Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER))
-    val glVersion = openGlVersion(appContext)
+    val glVersion = formatGlVersion(glEsVersion)
 
-    return WallpaperCapabilitiesData(
+    val snapshot = WallpaperCapabilitiesData(
       supportsStaticWallpaper = staticSupport.canApplyDirectly,
       supportsLiveWallpaper = supportsLive,
       supportsOpenGlLiveWallpaper = supportsOpenGl,
-      supportsTilt = supportsOpenGl && TiltSensor.isAvailable(appContext),
+      supportsTilt = supportsOpenGl && supportsTilt(appContext),
       supportsPerScreenLiveWallpaper = supportsOpenGl && supportsPerScreenLiveWallpaper(),
       supportsHomeWallpaper = staticSupport.canApplyDirectly,
       supportsLockWallpaper = staticSupport.canApplyDirectly,
@@ -56,28 +115,34 @@ object AndroidCapabilities {
       // manufacture a renderer string that would be misleading on devices with multiple GPUs.
       openGlRenderer = null,
     )
+    cachedSnapshot = CachedSnapshot(now, snapshot)
+    return snapshot
   }
 
   fun staticWallpaperSupport(context: Context): StaticWallpaperSupport {
     val manager = WallpaperManager.getInstance(context.applicationContext)
-    val supported = runCatching { manager.isWallpaperSupported }.getOrDefault(false)
+    val supported = cachedWallpaperSupported ?: runCatching {
+      manager.isWallpaperSupported
+    }.getOrDefault(false).also { cachedWallpaperSupported = it }
     val allowed = runCatching { manager.isSetWallpaperAllowed }.getOrDefault(false)
     return StaticWallpaperSupport(supported, allowed)
   }
 
   fun hasVideoLiveWallpaper(context: Context): Boolean {
     val appContext = context.applicationContext
-    return appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_LIVE_WALLPAPER) &&
-      resolves(appContext.packageManager, Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)) &&
-      hasWallpaperService(appContext, VideoLiveWallpaper::class.java)
+    val packageManager = appContext.packageManager
+    return hasLiveWallpaperFeature(packageManager) &&
+      hasVideoService(appContext) &&
+      resolves(packageManager, Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER))
   }
 
   fun hasOpenGlLiveWallpaper(context: Context): Boolean {
     val appContext = context.applicationContext
-    return appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_LIVE_WALLPAPER) &&
-      resolves(appContext.packageManager, Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)) &&
-      hasWallpaperService(appContext, OpenGlLiveWallpaper::class.java) &&
-      OpenGlLiveWallpaper.isOpenGlEs2Supported(appContext)
+    val packageManager = appContext.packageManager
+    return hasLiveWallpaperFeature(packageManager) &&
+      hasOpenGlService(appContext) &&
+      reqGlEsVersion(appContext) >= OPENGL_ES2_VERSION &&
+      resolves(packageManager, Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER))
   }
 
   /**
@@ -86,13 +151,17 @@ object AndroidCapabilities {
    * public, so an unreadable flag counts as on: the public API 36 SDK only ships enabled flags.
    */
   fun supportsPerScreenLiveWallpaper(): Boolean {
-    if (Build.VERSION.SDK_INT < PerScreenLiveSupport.MIN_SDK) {
-      return false
+    cachedPerScreenSupport?.let { return it }
+    val supported = if (Build.VERSION.SDK_INT < PerScreenLiveSupport.MIN_SDK) {
+      false
+    } else {
+      val contentHandling = runCatching {
+        Class.forName("android.app.Flags").getMethod("liveWallpaperContentHandling").invoke(null) as Boolean
+      }.getOrDefault(true)
+      PerScreenLiveSupport.isSupported(Build.VERSION.SDK_INT, contentHandling)
     }
-    val contentHandling = runCatching {
-      Class.forName("android.app.Flags").getMethod("liveWallpaperContentHandling").invoke(null) as Boolean
-    }.getOrDefault(true)
-    return PerScreenLiveSupport.isSupported(Build.VERSION.SDK_INT, contentHandling)
+    cachedPerScreenSupport = supported
+    return supported
   }
 
   fun resolves(packageManager: PackageManager, intent: Intent): Boolean {
@@ -116,6 +185,35 @@ object AndroidCapabilities {
     }.getOrNull()
   }
 
+  private fun hasLiveWallpaperFeature(packageManager: PackageManager): Boolean {
+    return cachedHasLiveWallpaperFeature ?: runCatching {
+      packageManager.hasSystemFeature(PackageManager.FEATURE_LIVE_WALLPAPER)
+    }.getOrDefault(false).also { cachedHasLiveWallpaperFeature = it }
+  }
+
+  private fun hasVideoService(context: Context): Boolean {
+    return cachedHasVideoService ?: hasWallpaperService(context, VideoLiveWallpaper::class.java)
+      .also { cachedHasVideoService = it }
+  }
+
+  private fun hasOpenGlService(context: Context): Boolean {
+    return cachedHasOpenGlService ?: hasWallpaperService(context, OpenGlLiveWallpaper::class.java)
+      .also { cachedHasOpenGlService = it }
+  }
+
+  private fun supportsTilt(context: Context): Boolean {
+    return cachedSupportsTilt ?: runCatching {
+      TiltSensor.isAvailable(context)
+    }.getOrDefault(false).also { cachedSupportsTilt = it }
+  }
+
+  private fun reqGlEsVersion(context: Context): Int {
+    return cachedReqGlEsVersion ?: run {
+      val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+      manager?.deviceConfigurationInfo?.reqGlEsVersion ?: 0
+    }.also { cachedReqGlEsVersion = it }
+  }
+
   private fun hasWallpaperService(context: Context, serviceClass: Class<*>): Boolean {
     return runCatching {
       context.packageManager.getServiceInfo(
@@ -126,9 +224,7 @@ object AndroidCapabilities {
     }.getOrDefault(false)
   }
 
-  private fun openGlVersion(context: Context): String? {
-    val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-    val version = manager?.deviceConfigurationInfo?.reqGlEsVersion ?: return null
+  private fun formatGlVersion(version: Int): String? {
     if (version == 0) {
       return null
     }

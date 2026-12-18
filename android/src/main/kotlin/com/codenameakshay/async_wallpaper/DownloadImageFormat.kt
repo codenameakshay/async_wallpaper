@@ -14,15 +14,28 @@ internal fun downloadExceptionReason(error: Exception): String = when (error) {
 internal object DownloadImageFormat {
   data class Selection(val mimeType: String, val extension: String)
 
+  /**
+   * Pre-download header gate: returns `true` for missing/blank headers, `image/` MIME types, and
+   * generic octet-stream responses (whose real image format can be sniffed after download), and
+   * `false` for explicit non-image types such as `text/html`, `application/json`, or `video/`.
+   */
+  fun isAcceptableHttpContentType(httpContentType: String?): Boolean {
+    val normalized = normalize(httpContentType) ?: return true
+    return normalized.startsWith("image/") ||
+      normalized == "application/octet-stream" ||
+      normalized == "binary/octet-stream"
+  }
+
   fun choose(decodedMimeType: String?, httpContentType: String?): Selection? {
     val httpMimeType = normalize(httpContentType)
     if (httpMimeType != null && !httpMimeType.startsWith("image/")) {
       return null
     }
-    return if (normalize(decodedMimeType) != null) {
-      selectionFor(decodedMimeType)
+    val decoded = normalize(decodedMimeType)
+    return if (decoded != null) {
+      selectionForNormalized(decoded)
     } else {
-      selectionFor(httpContentType)
+      selectionForNormalized(httpMimeType)
     }
   }
 
@@ -46,8 +59,8 @@ internal object DownloadImageFormat {
     "image/jpeg, image/jpg, image/png, image/x-png, image/webp, image/x-webp, " +
       "image/gif, image/bmp, image/x-ms-bmp, image/heic, image/heif, image/avif"
 
-  private fun selectionFor(value: String?): Selection? {
-    return when (normalize(value)) {
+  private fun selectionForNormalized(normalized: String?): Selection? {
+    return when (normalized) {
       "image/jpeg", "image/jpg" -> Selection("image/jpeg", "jpg")
       "image/png", "image/x-png" -> Selection("image/png", "png")
       "image/webp", "image/x-webp" -> Selection("image/webp", "webp")

@@ -1,6 +1,7 @@
 package com.codenameakshay.async_wallpaper
 
 import android.content.Context
+import java.io.File
 import java.util.Calendar
 
 internal object WallpaperRotationRunner {
@@ -10,22 +11,32 @@ internal object WallpaperRotationRunner {
     expectedGeneration: Long?,
     isStillRequested: () -> Boolean = { true },
   ): Boolean = WallpaperRotationCoordinator.withLock {
-    val store = WallpaperRotationStore(context)
+    reconcileLocked(context, WallpaperRotationStore(context), reason, expectedGeneration, isStillRequested)
+  }
+
+  internal fun reconcileLocked(
+    context: Context,
+    store: WallpaperRotationStore,
+    reason: String,
+    expectedGeneration: Long?,
+    isStillRequested: () -> Boolean = { true },
+  ): Boolean {
+    val currentGeneration = store.getGeneration()
     if (!shouldApply(
         isRunning = store.isRunning(),
         expectedGeneration = expectedGeneration,
-        currentGeneration = store.getGeneration(),
+        currentGeneration = currentGeneration,
         isStillRequested = isStillRequested(),
         schedulesPending = store.areSchedulesPending(),
       )
     ) {
-      return@withLock true
+      return true
     }
-    val config = store.getConfig() ?: return@withLock true
+    val config = store.getConfig() ?: return true
     when (reason) {
       WallpaperRotationScheduler.REASON_BOOT -> {
         if (config.enableIntervalTrigger) {
-          WallpaperRotationScheduler.schedulePeriodic(context, config.intervalMinutes)
+          WallpaperRotationScheduler.schedulePeriodic(context, config.intervalMinutes, currentGeneration)
           store.setNextRunEpochMs(
             System.currentTimeMillis() + config.intervalMinutes.toLong() * 60_000L,
           )
@@ -34,22 +45,23 @@ internal object WallpaperRotationRunner {
           store.setNextRunEpochMs(0L)
         }
         if (config.enableChargingTrigger) {
-          WallpaperRotationScheduler.scheduleCharging(context, config.intervalMinutes)
+          WallpaperRotationScheduler.scheduleCharging(context, config.intervalMinutes, currentGeneration)
         } else {
           WallpaperRotationScheduler.cancelCharging(context)
         }
-        reconcileTimeOfDay(context, config)
+        reconcileTimeOfDay(context, config, currentGeneration)
       }
-      WallpaperRotationScheduler.REASON_CLOCK_CHANGE -> reconcileTimeOfDay(context, config)
+      WallpaperRotationScheduler.REASON_CLOCK_CHANGE -> reconcileTimeOfDay(context, config, currentGeneration)
       WallpaperRotationScheduler.REASON_TIME_OF_DAY -> {
         if (!config.enableTimeOfDayTrigger) {
           WallpaperRotationScheduler.cancelTimeOfDay(context)
-          return@withLock true
+          return true
         }
         WallpaperRotationScheduler.scheduleTimeOfDay(
           context,
           config.activeHoursStart,
           strictlyAfterNow = true,
+          generation = currentGeneration,
         )
         val currentHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         if (WallpaperRotationScheduleMath.isWithinActiveHours(
@@ -58,17 +70,21 @@ internal object WallpaperRotationRunner {
             config.activeHoursEnd,
           )
         ) {
-          return@withLock runNext(context, expectedGeneration, isStillRequested)
+          return runNextLocked(context, store, expectedGeneration, isStillRequested)
         }
       }
-      else -> return@withLock false
+      else -> return false
     }
-    true
+    return true
   }
 
-  private fun reconcileTimeOfDay(context: Context, config: StoredWallpaperRotationConfig) {
+  private fun reconcileTimeOfDay(
+    context: Context,
+    config: StoredWallpaperRotationConfig,
+    generation: Long,
+  ) {
     if (config.enableTimeOfDayTrigger) {
-      WallpaperRotationScheduler.scheduleTimeOfDay(context, config.activeHoursStart)
+      WallpaperRotationScheduler.scheduleTimeOfDay(context, config.activeHoursStart, generation = generation)
     } else {
       WallpaperRotationScheduler.cancelTimeOfDay(context)
     }
@@ -79,7 +95,15 @@ internal object WallpaperRotationRunner {
     expectedGeneration: Long? = null,
     isStillRequested: () -> Boolean = { true },
   ): Boolean = WallpaperRotationCoordinator.withLock {
-    val store = WallpaperRotationStore(context)
+    runNextLocked(context, WallpaperRotationStore(context), expectedGeneration, isStillRequested)
+  }
+
+  internal fun runNextLocked(
+    context: Context,
+    store: WallpaperRotationStore,
+    expectedGeneration: Long? = null,
+    isStillRequested: () -> Boolean = { true },
+  ): Boolean {
     if (!shouldApply(
         isRunning = store.isRunning(),
         expectedGeneration = expectedGeneration,
@@ -88,22 +112,22 @@ internal object WallpaperRotationRunner {
         schedulesPending = store.areSchedulesPending(),
       )
     ) {
-      return@withLock true
+      return true
     }
     val engine = WallpaperRotationEngine(context, store)
-    val success = engine.applyNextWallpaper()
-    val config = store.getConfig()
-    if (config != null && config.enableIntervalTrigger) {
-      val nextRunEpochMs =
-        System.currentTimeMillis() + config.intervalMinutes.toLong() * 60_000L
-      store.setNextRunEpochMs(nextRunEpochMs)
-    }
-    success
+    return engine.applyNextWallpaper(updateIntervalNextRun = true)
   }
 
   /** Stops rotation, cancels every rotation trigger, and deletes the rotation cache. */
   fun stop(context: Context): Boolean = WallpaperRotationCoordinator.withLock {
     val store = WallpaperRotationStore(context)
+    if (!store.isRunning() && !store.areSchedulesPending()) {
+      val cacheDir = File(context.applicationContext.filesDir, WallpaperRotationEngine.CACHE_DIR_NAME)
+      if (cacheDir.exists()) {
+        cacheDir.deleteRecursively()
+      }
+      return@withLock true
+    }
     if (!store.stopRotation()) {
       return@withLock false
     }
@@ -122,10 +146,14 @@ internal object WallpaperRotationRunner {
    * uses the latest stored config and returns without applying a wallpaper.
    */
   fun recoverPendingSchedules(context: Context): Boolean = WallpaperRotationCoordinator.withLock {
-    val store = WallpaperRotationStore(context)
-    recoverPendingRotationSchedules(store) { config ->
-      WallpaperRotationScheduler.await(WallpaperRotationScheduler.reconcile(context, store, config))
-    }
+    recoverPendingSchedulesLocked(context, WallpaperRotationStore(context))
+  }
+
+  internal fun recoverPendingSchedulesLocked(
+    context: Context,
+    store: WallpaperRotationStore,
+  ): Boolean = recoverPendingRotationSchedules(store) { config ->
+    WallpaperRotationScheduler.await(WallpaperRotationScheduler.reconcile(context, store, config))
   }
 
   internal fun shouldApply(

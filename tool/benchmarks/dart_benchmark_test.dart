@@ -1,11 +1,9 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:async_wallpaper/async_wallpaper.dart';
 import 'package:async_wallpaper/pigeon_impl_api.dart';
 import 'package:async_wallpaper/src/wallpaper_client.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _NoopWallpaperClient implements WallpaperClient {
@@ -54,11 +52,25 @@ class _NoopWallpaperClient implements WallpaperClient {
       const LiveWallpaperScreens();
 }
 
+class _StubWallpaperApi extends WallpaperApi {
+  @override
+  Future<OperationResultData> applyWallpaper(
+    StaticWallpaperRequestData request,
+  ) async {
+    return OperationResultData(
+      status: OperationStatusData.applied,
+      requestedTarget: WallpaperTargetData.home,
+      home: TargetResultData(status: TargetStatusData.applied),
+    );
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('Dart layer performance benchmark', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    // ignore: invalid_use_of_visible_for_testing_member
     AsyncWallpaper.debugSetClient(_NoopWallpaperClient());
 
     final codec = WallpaperApi.pigeonChannelCodec;
@@ -179,6 +191,27 @@ void main() {
       },
     );
 
+    // Production PigeonWallpaperClient zero-copy wire path
+    // ignore: invalid_use_of_visible_for_testing_member
+    AsyncWallpaper.debugSetClient(
+      PigeonWallpaperClient(api: _StubWallpaperApi()),
+    );
+    results['dart_pigeon_client_bytes_16mb_us'] = await benchUs(
+      100,
+      10,
+      () async {
+        final r = await AsyncWallpaper.applyWallpaper(
+          StaticWallpaperRequest(
+            source: source16Mb,
+            target: WallpaperTarget.home,
+          ),
+        );
+        expect(r.status, WallpaperOperationStatus.applied);
+      },
+    );
+    // ignore: invalid_use_of_visible_for_testing_member
+    AsyncWallpaper.debugSetClient(_NoopWallpaperClient());
+
     results['dart_material_you_support_warm_us'] = await benchUs(
       500,
       20,
@@ -195,6 +228,7 @@ void main() {
       print('${entry.key.padRight(46)} ${entry.value.toStringAsFixed(2)} us');
     }
 
+    // ignore: invalid_use_of_visible_for_testing_member
     AsyncWallpaper.debugResetClient();
     debugDefaultTargetPlatformOverride = null;
   });

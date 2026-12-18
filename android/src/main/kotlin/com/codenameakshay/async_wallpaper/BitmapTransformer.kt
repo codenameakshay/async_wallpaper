@@ -318,18 +318,45 @@ object BitmapTransformMath {
 
 /** Applies [BitmapTransformMath] geometry using Android's bitmap and canvas APIs. */
 object BitmapTransformer {
+  private data class CachedCanvasSize(
+    val orientation: Int,
+    val metricsWidth: Int,
+    val metricsHeight: Int,
+    val result: Pair<Int, Int>,
+  )
+
+  @Volatile
+  private var cachedCanvasSize: CachedCanvasSize? = null
+
   /** The wallpaper canvas for the default display; needs no Activity, so workers can use it. */
   fun wallpaperCanvasSize(context: Context): Pair<Int, Int> {
+    val resources = context.resources
+    val orientation = resources.configuration.orientation
+    val metrics = resources.displayMetrics
+    val metricsWidth = metrics.widthPixels
+    val metricsHeight = metrics.heightPixels
+    val cached = cachedCanvasSize
+    if (
+      cached != null &&
+      cached.orientation == orientation &&
+      cached.metricsWidth == metricsWidth &&
+      cached.metricsHeight == metricsHeight
+    ) {
+      return cached.result
+    }
+
     val display = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
     val size = Point()
     if (display != null) {
       @Suppress("DEPRECATION")
       display.getRealSize(size)
     } else {
-      context.resources.displayMetrics.let { size.set(it.widthPixels, it.heightPixels) }
+      size.set(metricsWidth, metricsHeight)
     }
     val rotated = display?.rotation == Surface.ROTATION_90 || display?.rotation == Surface.ROTATION_270
-    return BitmapTransformMath.wallpaperCanvasSize(size.x, size.y, rotated)
+    val computed = BitmapTransformMath.wallpaperCanvasSize(size.x, size.y, rotated)
+    cachedCanvasSize = CachedCanvasSize(orientation, metricsWidth, metricsHeight, computed)
+    return computed
   }
 
   /** Calculates and applies a scale mode in one call. */
@@ -371,14 +398,44 @@ object BitmapTransformer {
       "Destination rectangle must have positive dimensions."
     }
 
+    // Zero-allocation fast path when an opaque source already matches the output 1:1.
+    if (
+      !bitmap.hasAlpha() &&
+      bitmap.width == geometry.outputWidth &&
+      bitmap.height == geometry.outputHeight &&
+      geometry.sourceRect.left == 0 &&
+      geometry.sourceRect.top == 0 &&
+      geometry.sourceRect.width == bitmap.width &&
+      geometry.sourceRect.height == bitmap.height &&
+      geometry.destinationRect.left == 0 &&
+      geometry.destinationRect.top == 0 &&
+      geometry.destinationRect.width == geometry.outputWidth &&
+      geometry.destinationRect.height == geometry.outputHeight
+    ) {
+      return bitmap
+    }
+
+    val coversOutput = !bitmap.hasAlpha() &&
+      geometry.destinationRect.left <= 0 &&
+      geometry.destinationRect.top <= 0 &&
+      geometry.destinationRect.right >= geometry.outputWidth &&
+      geometry.destinationRect.bottom >= geometry.outputHeight
+    val isScaled = geometry.sourceRect.width != geometry.destinationRect.width ||
+      geometry.sourceRect.height != geometry.destinationRect.height
+
     val output = createBitmap(
       geometry.outputWidth,
       geometry.outputHeight,
       Bitmap.Config.ARGB_8888,
     )
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    if (Color.alpha(backgroundColor) == 255) {
+      output.setHasAlpha(false)
+    }
+    val paint = Paint(if (isScaled) Paint.FILTER_BITMAP_FLAG else 0)
     Canvas(output).apply {
-      drawColor(backgroundColor)
+      if (!coversOutput) {
+        drawColor(backgroundColor)
+      }
       drawBitmap(
         bitmap,
         geometry.sourceRect.toAndroidRect(),

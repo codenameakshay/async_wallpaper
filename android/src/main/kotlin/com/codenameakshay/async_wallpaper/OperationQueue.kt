@@ -5,9 +5,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * A small, single-worker queue for operations that must not overlap.
+ * A small, single-worker queue for operations that must not overlap (or a caller-supplied executor
+ * lane with identical shutdown and once-completion guarantees).
  *
  * Wallpaper writes, media preparation, and persisted renderer configuration all mutate a shared
  * system or app-private resource. Keeping them on one worker makes their ordering explicit and
@@ -15,7 +17,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * submissions receive [OperationQueueShutdownException] exactly once.
  */
 class OperationQueue(
-  private val executor: ExecutorService = Executors.newSingleThreadExecutor(QueueThreadFactory()),
+  private val executor: ExecutorService = Executors.newSingleThreadExecutor(
+    namedDaemonThreadFactory("AsyncWallpaper-Operations"),
+  ),
 ) {
   private val lock = Any()
   private var acceptingWork = true
@@ -68,12 +72,39 @@ class OperationQueue(
     }
   }
 
-  private class QueueThreadFactory : ThreadFactory {
-    override fun newThread(runnable: Runnable): Thread {
-      return Thread(runnable, "AsyncWallpaper-Operations").apply {
-        isDaemon = true
+  companion object {
+    internal fun namedDaemonThreadFactory(
+      namePrefix: String,
+      priority: Int = Thread.NORM_PRIORITY,
+    ): ThreadFactory {
+      val sequence = AtomicInteger(1)
+      return ThreadFactory { runnable ->
+        val index = sequence.getAndIncrement()
+        val threadName = if (index == 1) namePrefix else "$namePrefix-$index"
+        Thread(runnable, threadName).apply {
+          isDaemon = true
+          this.priority = priority
+        }
       }
     }
+
+    internal fun fixedPool(
+      threads: Int,
+      namePrefix: String,
+      priority: Int = Thread.NORM_PRIORITY,
+    ): OperationQueue {
+      require(threads > 0) { "threads must be positive." }
+      return OperationQueue(
+        Executors.newFixedThreadPool(threads, namedDaemonThreadFactory(namePrefix, priority)),
+      )
+    }
+
+    internal fun singleWorker(
+      namePrefix: String,
+      priority: Int = Thread.NORM_PRIORITY,
+    ): OperationQueue = OperationQueue(
+      Executors.newSingleThreadExecutor(namedDaemonThreadFactory(namePrefix, priority)),
+    )
   }
 }
 

@@ -9,8 +9,13 @@ import android.util.Log
 import java.io.File
 import java.util.TimeZone
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Runs the daily schedule: one inexact alarm armed for the next switch, and an apply that always
@@ -21,9 +26,16 @@ internal object DailyScheduleRunner {
   private const val TAG = "DailySchedule"
   private const val CACHE_DIR_NAME = "wallpaper_daily_schedule"
   private const val ALARM_REQUEST_CODE = 42044
-  private val background = Executors.newCachedThreadPool { runnable ->
-    Thread(runnable, "async_wallpaper_daily_schedule").apply { isDaemon = true }
-  }
+  private val background = ThreadPoolExecutor(
+    2,
+    2,
+    30L,
+    TimeUnit.SECONDS,
+    LinkedBlockingQueue(),
+    ThreadFactory { runnable ->
+      Thread(runnable, "async_wallpaper_daily_schedule").apply { isDaemon = true }
+    },
+  ).apply { allowCoreThreadTimeOut(true) }
   private val deadlines = Executors.newSingleThreadScheduledExecutor { runnable ->
     Thread(runnable, "async_wallpaper_daily_deadline").apply { isDaemon = true }
   }
@@ -45,10 +57,12 @@ internal object DailyScheduleRunner {
     val engine = WallpaperRotationEngine(appContext, WallpaperRotationStore(appContext))
     val cacheRoot = File(appContext.filesDir, CACHE_DIR_NAME)
     val prepared = prepareRotationGeneration(cacheRoot) { staging ->
-      val names = entries.mapIndexed { index, entry ->
-        "entry_$index.jpg".takeIf { engine.cacheRotationSource(entry.source, File(staging, it)) }
-      }
-      if (null in names) emptyList() else names.filterNotNull()
+      engine.cacheSourcesBatch(
+        sources = entries.map { it.source },
+        stagingDir = staging,
+        fileNameForIndex = { index -> "entry_$index.jpg" },
+        failFast = true,
+      )
     }
     if (prepared == null) {
       store.setLastError("Unable to cache every daily schedule wallpaper.")
@@ -143,16 +157,35 @@ internal object DailyScheduleRunner {
   }
 
   fun applyInBackground(receiver: BroadcastReceiver, context: Context) {
+    dispatchReceiverWork(receiver, context, runDailyRefresh = true, beforeDailyRefresh = null)
+  }
+
+  /**
+   * Moves broadcast receiver work (including SharedPreferences reads) off the main thread under a
+   * single [BroadcastReceiver.goAsync] token with an 8-second safety deadline.
+   */
+  internal fun dispatchReceiverWork(
+    receiver: BroadcastReceiver,
+    context: Context,
+    runDailyRefresh: Boolean,
+    beforeDailyRefresh: (() -> Unit)? = null,
+  ) {
     val appContext = context.applicationContext
-    if (!DailyScheduleStore(appContext).isRunning()) return
     val pending = receiver.goAsync()
     runCatching {
       dispatchDailyScheduleBroadcast(
         execute = { task -> background.execute(task) },
         applyNow = {
-          broadcastApplyHandled(
-            WallpaperRotationCoordinator.tryWithLock(APPLY_LOCK_WAIT_MS) { applyCurrent(appContext, force = true).outcome },
-          )
+          beforeDailyRefresh?.invoke()
+          if (!runDailyRefresh || !DailyScheduleStore(appContext).isRunning()) {
+            true
+          } else {
+            broadcastApplyHandled(
+              WallpaperRotationCoordinator.tryWithLock(APPLY_LOCK_WAIT_MS) {
+                applyCurrent(appContext, force = true).outcome
+              },
+            )
+          }
         },
         deadline = { finish -> deadlines.schedule(finish, 8L, TimeUnit.SECONDS) },
         enqueueRecovery = {
@@ -280,14 +313,14 @@ internal fun applyDailyScheduleCurrent(
   val owner = DailyScheduleMath.ownerIndexAt(schedule.minutes, nowMs, timeZone)
   fun result(outcome: DailyScheduleApplyOutcomeData) =
     DailyScheduleApplyResultData(outcome = outcome, entryIndex = owner.toLong())
-  if (schedule.entries.any { !File(it.path).isFile }) {
+  if (hasMissingCacheFile(schedule.entries)) {
     cancelAlarm()
     store.setNextSwitchEpochMs(0L)
     store.setLastError(MISSING_CACHE_ERROR)
     return result(DailyScheduleApplyOutcomeData.FAILED)
   }
   arm(schedule, nowMs, timeZone)
-  if (!force && owner == store.getLastAppliedIndex()) {
+  if (!force && owner == store.getLastAppliedIndex(schedule.entries.size)) {
     return result(DailyScheduleApplyOutcomeData.ALREADY_CURRENT)
   }
   if (!apply(schedule.entries[owner].path, schedule.target)) {
@@ -310,7 +343,7 @@ internal fun dailyScheduleStatus(
   val schedule = store.getSchedule()
   val error = when {
     schedule == null && store.isRunning() -> INVALID_SCHEDULE_ERROR
-    schedule != null && schedule.entries.any { !File(it.path).isFile } -> MISSING_CACHE_ERROR
+    schedule != null && hasMissingCacheFile(schedule.entries) -> MISSING_CACHE_ERROR
     else -> null
   }
   val mode = when {
@@ -322,10 +355,40 @@ internal fun dailyScheduleStatus(
     mode = mode,
     entryCount = schedule?.entries?.size?.toLong() ?: 0L,
     currentEntryIndex = schedule?.let { DailyScheduleMath.ownerIndexAt(it.minutes, nowMs, timeZone).toLong() },
-    lastAppliedEntryIndex = schedule?.let { store.getLastAppliedIndex()?.toLong() },
+    lastAppliedEntryIndex = schedule?.let { store.getLastAppliedIndex(it.entries.size)?.toLong() },
     nextSwitchEpochMs = if (schedule != null && error == null) store.getNextSwitchEpochMs() else 0L,
     lastError = error ?: store.getLastError(),
   )
+}
+
+private fun hasMissingCacheFile(entries: List<DailyScheduleEntry>): Boolean {
+  if (entries.isEmpty()) return false
+  if (entries.size <= 3) {
+    return entries.any { !File(it.path).isFile }
+  }
+  val firstParent = File(entries[0].path).parentFile
+  if (firstParent != null) {
+    val parentPath = firstParent.path
+    var allSameParent = true
+    for (i in 1 until entries.size) {
+      if (File(entries[i].path).parent != parentPath) {
+        allSameParent = false
+        break
+      }
+    }
+    if (allSameParent) {
+      val listing = firstParent.list() ?: return true
+      val names = HashSet<String>(listing.size * 2)
+      for (name in listing) {
+        names.add(name)
+      }
+      for (i in 0 until entries.size) {
+        if (File(entries[i].path).name !in names) return true
+      }
+      return false
+    }
+  }
+  return entries.any { !File(it.path).isFile }
 }
 
 /**
@@ -335,15 +398,31 @@ internal fun dailyScheduleStatus(
  */
 internal fun dispatchDailyScheduleBroadcast(
   execute: (() -> Unit) -> Unit,
-  deadline: (() -> Unit) -> Unit,
+  deadline: (() -> Unit) -> Any?,
   enqueueRecovery: () -> Unit,
   finish: () -> Unit,
   applyNow: () -> Boolean = { false },
 ) {
   val finished = AtomicBoolean()
-  val finishOnce = { if (finished.compareAndSet(false, true)) finish() }
+  val deadlineHandle = AtomicReference<ScheduledFuture<*>?>()
+  val finishOnce = {
+    if (finished.compareAndSet(false, true)) {
+      deadlineHandle.getAndSet(null)?.cancel(false)
+      finish()
+    }
+  }
   try {
-    deadline(finishOnce)
+    val handle = deadline(finishOnce) as? ScheduledFuture<*>
+    if (handle != null) {
+      if (finished.get()) {
+        handle.cancel(false)
+      } else {
+        deadlineHandle.set(handle)
+        if (finished.get()) {
+          deadlineHandle.getAndSet(null)?.cancel(false)
+        }
+      }
+    }
     execute {
       try {
         if (!runCatching(applyNow).getOrDefault(false)) enqueueRecovery()

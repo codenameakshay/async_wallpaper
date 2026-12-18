@@ -13,7 +13,7 @@ internal object DownloadSourceMaterializer {
       return source.use { opened ->
         createTemporaryFile().also { file ->
           temporaryFile = file
-          file.outputStream().use { output -> opened.input.copyTo(output) }
+          file.outputStream().use { output -> opened.input.copyTo(output, bufferSize = BUFFER_SIZE) }
         }
       }
     } catch (error: Throwable) {
@@ -21,4 +21,6 @@ internal object DownloadSourceMaterializer {
       throw error
     }
   }
+
+  private const val BUFFER_SIZE = 128 * 1024
 }

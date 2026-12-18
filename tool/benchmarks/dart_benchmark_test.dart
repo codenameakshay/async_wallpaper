@@ -1,0 +1,201 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:async_wallpaper/async_wallpaper.dart';
+import 'package:async_wallpaper/pigeon_impl_api.dart';
+import 'package:async_wallpaper/src/wallpaper_client.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _NoopWallpaperClient implements WallpaperClient {
+  @override
+  Future<WallpaperCapabilities> getCapabilities() async =>
+      const WallpaperCapabilities(supportsStaticWallpaper: true);
+
+  @override
+  Future<WallpaperOperationResult> applyWallpaper(
+    StaticWallpaperRequest request,
+  ) async {
+    wallpaperSourceToData(request.source);
+    return const WallpaperOperationResult(
+      status: WallpaperOperationStatus.applied,
+      requestedTarget: WallpaperTarget.home,
+      home: WallpaperTargetResult(status: WallpaperTargetStatus.applied),
+    );
+  }
+
+  @override
+  Future<WallpaperOperationResult> prepareVideoWallpaper(
+    VideoWallpaperRequest request,
+  ) async => const WallpaperOperationResult(
+    status: WallpaperOperationStatus.awaitingUserConfirmation,
+    requestedTarget: WallpaperTarget.both,
+  );
+
+  @override
+  Future<WallpaperOperationResult> openLiveWallpaperPreview(
+    VideoWallpaperRequest request,
+  ) async => const WallpaperOperationResult(
+    status: WallpaperOperationStatus.previewOpened,
+    requestedTarget: WallpaperTarget.both,
+  );
+
+  @override
+  Future<WallpaperOperationResult> applyOpenGlWallpaper(
+    OpenGlLiveWallpaperRequest request,
+  ) async => const WallpaperOperationResult(
+    status: WallpaperOperationStatus.previewOpened,
+    requestedTarget: WallpaperTarget.both,
+  );
+
+  @override
+  Future<LiveWallpaperScreens> getLiveWallpaperScreens() async =>
+      const LiveWallpaperScreens();
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('Dart layer performance benchmark', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    AsyncWallpaper.debugSetClient(_NoopWallpaperClient());
+
+    final codec = WallpaperApi.pigeonChannelCodec;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    void mockChannel(String name, Object? value) {
+      messenger.setMockMessageHandler(name, (ByteData? _) async {
+        return codec.encodeMessage(<Object?>[value]);
+      });
+    }
+
+    mockChannel(
+      'dev.flutter.pigeon.async_wallpaper.WallpaperApi.startWallpaperRotation',
+      true,
+    );
+    mockChannel(
+      'dev.flutter.pigeon.async_wallpaper.WallpaperApi.startDailySchedule',
+      true,
+    );
+    mockChannel(
+      'dev.flutter.pigeon.async_wallpaper.WallpaperApi.checkMaterialYouSupport',
+      MaterialYouSupportData(
+        isSupported: true,
+        androidVersion: '15',
+        sdkInt: 35,
+      ),
+    );
+
+    final urls100 = List<WallpaperRotationSource>.generate(
+      100,
+      (i) => WallpaperRotationSource(
+        sourceType: WallpaperSourceType.url,
+        source:
+            'https://cdn.example.com/wallpapers/collection-2026/ultra_hd_$i.jpg?w=3840&q=95#hero',
+      ),
+    );
+    final dailyEntries100 = List<DailyScheduleEntry>.generate(
+      100,
+      (i) => DailyScheduleEntry(minuteOfDay: i * 14, source: urls100[i]),
+    );
+    final shader60Kb =
+        'precision mediump float;\n${'// padding line for shader benchmark 0123456789\n' * 1200}void main(){gl_FragColor=vec4(1.0);}\n';
+    final payload16Mb = Uint8List(16 * 1024 * 1024);
+    for (var i = 0; i < payload16Mb.length; i += 4096) {
+      payload16Mb[i] = (i & 0xFF);
+    }
+
+    Future<double> benchUs(
+      int iterations,
+      int warmup,
+      Future<void> Function() body,
+    ) async {
+      for (var i = 0; i < warmup; i++) {
+        await body();
+      }
+      final sw = Stopwatch()..start();
+      for (var i = 0; i < iterations; i++) {
+        await body();
+      }
+      sw.stop();
+      return sw.elapsedMicroseconds / iterations;
+    }
+
+    final results = <String, double>{};
+
+    results['dart_rotation_100_urls_validate_us'] = await benchUs(
+      50,
+      5,
+      () async {
+        final r = await AsyncWallpaper.startWallpaperRotation(
+          WallpaperRotationRequest(
+            sources: urls100,
+            target: WallpaperTarget.home,
+            intervalMinutes: 60,
+          ),
+        );
+        expect(r.isSuccess, isTrue);
+      },
+    );
+
+    results['dart_daily_schedule_100_urls_validate_us'] = await benchUs(
+      50,
+      5,
+      () async {
+        final r = await AsyncWallpaper.startDailySchedule(
+          DailyScheduleRequest(
+            entries: dailyEntries100,
+            target: WallpaperTarget.home,
+          ),
+        );
+        expect(r.isSuccess, isTrue);
+      },
+    );
+
+    results['dart_opengl_60kb_shader_validate_us'] = await benchUs(
+      200,
+      10,
+      () async {
+        final r = await AsyncWallpaper.setOpenGlLiveWallpaper(
+          OpenGlLiveWallpaperRequest(fragmentShader: shader60Kb),
+        );
+        expect(r.status, WallpaperOperationStatus.previewOpened);
+      },
+    );
+
+    final source16Mb = WallpaperSource.bytes(payload16Mb);
+    results['dart_source_bytes_16mb_to_pigeon_us'] = await benchUs(
+      30,
+      3,
+      () async {
+        final r = await AsyncWallpaper.applyWallpaper(
+          StaticWallpaperRequest(
+            source: source16Mb,
+            target: WallpaperTarget.home,
+          ),
+        );
+        expect(r.status, WallpaperOperationStatus.applied);
+      },
+    );
+
+    results['dart_material_you_support_warm_us'] = await benchUs(
+      500,
+      20,
+      () async {
+        final s = await AsyncWallpaper.checkMaterialYouSupport();
+        expect(s.isSupported, isTrue);
+      },
+    );
+
+    // ignore: avoid_print
+    print('DART_BENCHMARK_JSON=${jsonEncode(results)}');
+    for (final entry in results.entries) {
+      // ignore: avoid_print
+      print('${entry.key.padRight(46)} ${entry.value.toStringAsFixed(2)} us');
+    }
+
+    AsyncWallpaper.debugResetClient();
+    debugDefaultTargetPlatformOverride = null;
+  });
+}

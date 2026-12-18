@@ -1,0 +1,56 @@
+{
+  "baseline_commit": "25991ac54b96b7cc2e337e7e704759d07ad1d0d9",
+  "wave1_commit": "b6b6a636bfb53ef087a7d58984f599f602925a47",
+  "wave2_commit": "df368db2007c44a2b456f51b468ffd5dbf1d5384",
+  "android_emulator": {
+    "host": "ROG-Strix-AK",
+    "avd": "Pool_1",
+    "sdk_int": 35,
+    "display": "720x1600",
+    "metrics": {
+      "capabilities_snapshot_cold": {"median_ms": 10.8487, "min_ms": 10.8487, "mean_ms": 10.8487, "median_us": 10848.7},
+      "capabilities_snapshot_warm": {"median_ms": 0.0185, "min_ms": 0.0181, "mean_ms": 0.021534, "median_us": 18.5},
+      "source_load_and_transform_12mp_exif": {"median_ms": 178.8972, "min_ms": 162.6414, "mean_ms": 185.1535, "median_us": 178897.2},
+      "bitmap_transform_identity_opaque": {"median_ms": 0.0186, "min_ms": 0.0181, "mean_ms": 0.02337, "median_us": 18.6},
+      "static_apply_12mp_exif_home_cold": {"median_ms": 233.842, "min_ms": 153.4797, "mean_ms": 214.8563, "median_us": 233842},
+      "static_apply_12mp_both_cold": {"median_ms": 248.6328, "min_ms": 202.2363, "mean_ms": 225.43455, "median_us": 248632.8},
+      "static_apply_exact_display_home_cold": {"median_ms": 163.5318, "min_ms": 144.1558, "mean_ms": 184.9035, "median_us": 163531.8},
+      "static_apply_bytes_4k_home_cold": {"median_ms": 249.5993, "min_ms": 207.6612, "mean_ms": 228.63025, "median_us": 249599.3},
+      "static_apply_same_wallpaper_warm": {"median_ms": 0.4577, "min_ms": 0.2027, "mean_ms": 0.70611, "median_us": 457.7},
+      "static_apply_12mp_home_then_lock_warm": {"median_ms": 237.3433, "min_ms": 237.3433, "mean_ms": 237.3433, "median_us": 237343.3, "wave1_median_ms": 158.4603},
+      "download_validate_and_save_mediastore_4k": {"median_ms": 103.9038, "min_ms": 102.0704, "mean_ms": 130.524067, "median_us": 103903.8, "wave1_median_ms": 90.412},
+      "download_reject_4mb_non_image": {"median_ms": 69.9391, "min_ms": 58.9318, "mean_ms": 69.24286, "median_us": 69939.1},
+      "static_apply_url_4k_cold": {"median_ms": 293.2673, "min_ms": 289.8455, "mean_ms": 308.0472, "median_us": 293267.3},
+      "static_apply_url_4k_warm_lock": {"median_ms": 110.5454, "min_ms": 110.5454, "mean_ms": 110.5454, "median_us": 110545.4},
+      "video_prepare_10mb_cold": {"median_ms": 83.1315, "min_ms": 35.8576, "mean_ms": 102.7617, "median_us": 83131.5},
+      "video_prepare_10mb_file_warm": {"median_ms": 0.1703, "min_ms": 0.16, "mean_ms": 0.1808, "median_us": 170.3},
+      "video_promote_pending": {"median_ms": 5.0427, "min_ms": 3.7384, "mean_ms": 5.06734, "median_us": 5042.7},
+      "opengl_shader_static_validate_16kb_cold": {"median_ms": 15.2269, "min_ms": 15.2269, "mean_ms": 15.2269, "median_us": 15226.9},
+      "opengl_shader_static_validate_16kb_warm": {"median_ms": 0.0126, "min_ms": 0.0106, "mean_ms": 0.016492, "median_us": 12.6},
+      "opengl_stage_driver_check_cold": {"median_ms": 37.6671, "min_ms": 37.6671, "mean_ms": 37.6671, "median_us": 37667.1},
+      "opengl_stage_driver_check_warm": {"median_ms": 0.0504, "min_ms": 0.044, "mean_ms": 0.04949, "median_us": 50.4},
+      "opengl_texture_upload_2048": {"median_ms": 56.8089, "min_ms": 56.4644, "mean_ms": 71.067167, "median_us": 56808.9},
+      "opengl_render_100_frames": {"median_ms": 60.5377, "min_ms": 58.5719, "mean_ms": 61.6769, "median_us": 60537.7},
+      "opengl_store_stage_activate_cleanup": {"median_ms": 6.1609, "min_ms": 5.3692, "mean_ms": 6.09522, "median_us": 6160.9},
+      "rotation_start_12_wallpapers_4k": {"median_ms": 420.0464, "min_ms": 258.4716, "mean_ms": 339.259, "median_us": 420046.4, "wave1_median_ms": 361.7869},
+      "rotation_rotate_now": {"median_ms": 134.189, "min_ms": 107.5551, "mean_ms": 171.59378, "median_us": 134189},
+      "rotation_get_status": {"median_ms": 0.0139, "min_ms": 0.0137, "mean_ms": 0.014313, "median_us": 13.9},
+      "daily_schedule_start_24_entries": {"median_ms": 366.4107, "min_ms": 366.4107, "mean_ms": 366.4107, "median_us": 366410.7, "wave1_median_ms": 271.2013},
+      "daily_schedule_get_status_24_entries": {"median_ms": 0.0642, "min_ms": 0.0456, "mean_ms": 0.137892, "median_us": 64.2},
+      "daily_schedule_fail_fast_24_entries": {"median_ms": 1.676, "min_ms": 1.676, "mean_ms": 1.676, "median_us": 1676, "wave1_median_ms": 0.8908},
+      "daily_schedule_math_next_switch_100x100": {"median_ms": 2.2862, "min_ms": 0.2286, "mean_ms": 2.11153, "median_us": 2286.2, "wave1_median_ms": 0.686},
+      "live_wallpaper_screens_query": {"median_ms": 0.017, "min_ms": 0.0117, "mean_ms": 0.07048, "median_us": 17}
+    }
+  },
+  "dart_vm_mac": {
+    "dart_rotation_100_urls_validate_us": 129.5,
+    "dart_daily_schedule_100_urls_validate_us": 117.96,
+    "dart_opengl_60kb_shader_validate_us": 28.16,
+    "dart_pigeon_client_bytes_16mb_us": 32.48,
+    "dart_material_you_support_warm_us": 8.312
+  },
+  "ios_swift_mac": {
+    "ios_image_validate_4k_ms": 2.770,
+    "ios_transport_download_4k_ms": 0.288
+  }
+}

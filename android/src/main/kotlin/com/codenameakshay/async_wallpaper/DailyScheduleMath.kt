@@ -56,8 +56,8 @@ internal object DailyScheduleMath {
 
     val floorMin = Math.floorDiv(nowMs, MINUTE_MS) * MINUTE_MS
     val usesDst = timeZone.useDaylightTime()
-    val offsetNow = if (usesDst) timeZone.getOffset(nowMs) else timeZone.rawOffset
-    val localNow = localMinuteOfDay(nowMs, offsetNow)
+    val offsetNow = if (usesDst) timeZone.getOffset(floorMin) else timeZone.rawOffset
+    val localNow = localMinuteOfDay(floorMin, offsetNow)
 
     // Single fused pass computes owner, smallest minute, and smallest minute strictly after localNow.
     var owner = -1
@@ -139,11 +139,7 @@ internal object DailyScheduleMath {
     endMs: Long,
     expectedOffset: Int,
   ): Boolean {
-    if (timeZone.getOffset(startMs) != expectedOffset) return false
     if (timeZone.getOffset(endMs) != expectedOffset) return false
-    if (endMs - startMs > MINUTE_MS && timeZone.getOffset(endMs - MINUTE_MS) != expectedOffset) {
-      return false
-    }
     var sample = startMs + DST_SAMPLE_STEP_MS
     while (sample < endMs) {
       if (timeZone.getOffset(sample) != expectedOffset) return false

@@ -50,42 +50,74 @@ internal object DailyScheduleMath {
 
   /** The first whole minute after [nowMs] at which a different entry owns the clock, or null. */
   fun nextSwitchMs(minutes: List<Int>, nowMs: Long, timeZone: TimeZone): Long? {
-    require(minutes.isNotEmpty())
-    if (minutes.size < 2) return null
+    val size = minutes.size
+    require(size > 0)
+    if (size < 2) return null
 
     val floorMin = Math.floorDiv(nowMs, MINUTE_MS) * MINUTE_MS
-    val offsetNow = timeZone.getOffset(nowMs)
+    val usesDst = timeZone.useDaylightTime()
+    val offsetNow = if (usesDst) timeZone.getOffset(nowMs) else timeZone.rawOffset
     val localNow = localMinuteOfDay(nowMs, offsetNow)
-    val owner = ownerIndex(minutes, localNow)
 
+    // Single fused pass computes owner, smallest minute, and smallest minute strictly after localNow.
+    var owner = -1
+    var ownerMinute = Int.MIN_VALUE
+    var latest = Int.MIN_VALUE
+    var latestIndex = 0
     var nextGreater = Int.MAX_VALUE
+    var nextGreaterIndex = -1
     var smallest = Int.MAX_VALUE
+    var smallestIndex = -1
     var allInRange = true
-    for (i in 0 until minutes.size) {
+
+    for (i in 0 until size) {
       val m = minutes[i]
-      if (m !in 0 until MINUTES_PER_DAY) {
-        allInRange = false
-        break
+      if (m > latest) {
+        latest = m
+        latestIndex = i
       }
-      if (m < smallest) smallest = m
-      if (m > localNow && m < nextGreater) nextGreater = m
+      if (m <= localNow && (owner == -1 || m > ownerMinute)) {
+        owner = i
+        ownerMinute = m
+      }
+      if (allInRange) {
+        if (m !in 0 until MINUTES_PER_DAY) {
+          allInRange = false
+        } else {
+          if (m < smallest) {
+            smallest = m
+            smallestIndex = i
+          }
+          if (m > localNow && m < nextGreater) {
+            nextGreater = m
+            nextGreaterIndex = i
+          }
+        }
+      }
+    }
+    if (owner == -1) {
+      owner = latestIndex
     }
 
     if (allInRange) {
-      val nextMinute = if (nextGreater != Int.MAX_VALUE) nextGreater else smallest
-      val deltaMinutes = if (nextMinute > localNow) {
-        nextMinute - localNow
+      val nextMinute: Int
+      val nextIndex: Int
+      if (nextGreaterIndex != -1) {
+        nextMinute = nextGreater
+        nextIndex = nextGreaterIndex
       } else {
-        nextMinute - localNow + MINUTES_PER_DAY
+        nextMinute = smallest
+        nextIndex = smallestIndex
       }
-      if (deltaMinutes in 1..MINUTES_PER_DAY) {
-        val candidate = floorMin + deltaMinutes * MINUTE_MS
-        val prevMinute = candidate - MINUTE_MS
-        if (hasConstantOffset(timeZone, floorMin, candidate, offsetNow)) {
-          if (
-            ownerIndex(minutes, localMinuteOfDay(candidate, offsetNow)) != owner &&
-            ownerIndex(minutes, localMinuteOfDay(prevMinute, offsetNow)) == owner
-          ) {
+      if (nextIndex != owner) {
+        val deltaMinutes = if (nextMinute > localNow) {
+          nextMinute - localNow
+        } else {
+          nextMinute - localNow + MINUTES_PER_DAY
+        }
+        if (deltaMinutes in 1..MINUTES_PER_DAY) {
+          val candidate = floorMin + deltaMinutes * MINUTE_MS
+          if (!usesDst || hasConstantDstOffset(timeZone, floorMin, candidate, offsetNow)) {
             return candidate
           }
         }
@@ -101,7 +133,7 @@ internal object DailyScheduleMath {
     return null
   }
 
-  private fun hasConstantOffset(
+  private fun hasConstantDstOffset(
     timeZone: TimeZone,
     startMs: Long,
     endMs: Long,
@@ -109,7 +141,6 @@ internal object DailyScheduleMath {
   ): Boolean {
     if (timeZone.getOffset(startMs) != expectedOffset) return false
     if (timeZone.getOffset(endMs) != expectedOffset) return false
-    if (!timeZone.useDaylightTime()) return true
     if (endMs - startMs > MINUTE_MS && timeZone.getOffset(endMs - MINUTE_MS) != expectedOffset) {
       return false
     }

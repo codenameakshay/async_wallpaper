@@ -14,15 +14,6 @@ internal data class StoredDailySchedule(val entries: List<DailyScheduleEntry>, v
 internal data class DailyScheduleSnapshot(val values: Map<String, *>)
 
 internal class DailyScheduleStore(private val prefs: SharedPreferences) {
-  private data class CachedSchedule(
-    val rawEntries: String,
-    val target: Int,
-    val schedule: StoredDailySchedule?,
-  )
-
-  @Volatile
-  private var cachedSchedule: CachedSchedule? = null
-
   constructor(context: Context) : this(
     context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
   )
@@ -167,5 +158,14 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
     private const val KEY_LAST_ERROR = "last_error"
     private const val JSON_MINUTE = "minute"
     private const val JSON_PATH = "path"
+
+    private data class CachedSchedule(
+      val rawEntries: String,
+      val target: Int,
+      val schedule: StoredDailySchedule?,
+    )
+
+    @Volatile
+    private var cachedSchedule: CachedSchedule? = null
   }
 }

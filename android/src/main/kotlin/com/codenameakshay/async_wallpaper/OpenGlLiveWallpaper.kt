@@ -776,12 +776,18 @@ class OpenGlLiveWallpaper : WallpaperService() {
   companion object {
     private const val TAG = "OpenGlLiveWallpaper"
 
+    @Volatile
+    private var cachedOpenGlEs2Supported: Boolean? = null
+
     /** Returns whether the platform advertises the ES2 context required by [GlRenderer]. */
     fun isOpenGlEs2Supported(context: Context): Boolean {
+      cachedOpenGlEs2Supported?.let { return it }
       val manager = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-      return manager?.deviceConfigurationInfo?.reqGlEsVersion?.let { version ->
+      val supported = manager?.deviceConfigurationInfo?.reqGlEsVersion?.let { version ->
         version >= OPENGL_ES2_VERSION
       } ?: false
+      cachedOpenGlEs2Supported = supported
+      return supported
     }
 
     /**
@@ -842,9 +848,8 @@ class OpenGlLiveWallpaper : WallpaperService() {
     private fun checkShaderOnDriver(
       fragmentShader: String,
     ): ShaderProgramValidator.ValidationError? {
-      val cacheKey = sha256HexOf(fragmentShader)
       synchronized(shaderCheckCacheLock) {
-        shaderCheckCache[cacheKey]
+        shaderCheckCache[fragmentShader]
       }?.let { cached ->
         return when (cached) {
           CachedDriverCheckResult.Passed -> null
@@ -856,11 +861,11 @@ class OpenGlLiveWallpaper : WallpaperService() {
       val rejection = shaderCheckRejection(checked)
       if (checked is GlRenderer.Result.Success) {
         synchronized(shaderCheckCacheLock) {
-          shaderCheckCache[cacheKey] = CachedDriverCheckResult.Passed
+          shaderCheckCache[fragmentShader] = CachedDriverCheckResult.Passed
         }
       } else if (rejection != null) {
         synchronized(shaderCheckCacheLock) {
-          shaderCheckCache[cacheKey] = CachedDriverCheckResult.Rejected(rejection)
+          shaderCheckCache[fragmentShader] = CachedDriverCheckResult.Rejected(rejection)
         }
       } else {
         Log.w(TAG, "Skipped the driver shader check: $checked")
@@ -1159,6 +1164,10 @@ internal object OpenGlWallpaperConfigurationStore {
   private val configurationLock = ReentrantLock()
   // Serializes blob installation, hardlinking, and unreferenced blob pruning inside blobs/.
   private val blobLock = Any()
+  private val textureFileHashCacheLock = Any()
+  private val textureFileHashCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 64
+  }
 
   fun load(context: Context): LoadedOpenGlConfiguration = load(
     context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE),
@@ -1376,12 +1385,14 @@ internal object OpenGlWallpaperConfigurationStore {
       if (prepared.closed || prepared.activated) {
         throw IOException("The staged OpenGL configuration is no longer available.")
       }
-      if (context.filesDir.canonicalFile != prepared.context.filesDir.canonicalFile) {
+      if (context !== prepared.context &&
+        context.filesDir != prepared.context.filesDir &&
+        context.filesDir.canonicalFile != prepared.context.filesDir.canonicalFile
+      ) {
         throw IOException("The staged OpenGL configuration belongs to another application.")
       }
       configurationLock.withLock {
         val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-        val previousPreferences = preferences.all
         val editor = preferences.edit()
           .putString(KEY_SHADER, prepared.configuration.fragmentShader)
           .putInt(KEY_FRAME_RATE, prepared.configuration.frameRate)
@@ -1395,10 +1406,9 @@ internal object OpenGlWallpaperConfigurationStore {
             editor.putString("$KEY_TEXTURE_PATH_PREFIX$index", path)
           }
         }
-        if (!editor.commit()) {
-          restoreConfigurationPreferences(preferences, previousPreferences)
-          throw IOException("Unable to persist the OpenGL wallpaper configuration.")
-        }
+        // OpenGlLiveWallpaper runs in the same process, so apply() updates the in-memory map
+        // immediately for engine loads and cleanup while persisting asynchronously off the caller thread.
+        editor.apply()
         prepared.activated = true
       }
     }
@@ -1557,13 +1567,30 @@ internal object OpenGlWallpaperConfigurationStore {
     if (!sourceFile.isFile || !sourceFile.canRead()) {
       throw TextureStorageException("Texture file is unavailable.")
     }
-    if (sourceFile.length() > ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES) {
+    val fileLength = sourceFile.length()
+    if (fileLength > ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES) {
       throw TextureStorageException("Texture file exceeds the configured byte limit.")
+    }
+    val fileMtime = sourceFile.lastModified()
+    val statCacheKey = "${sourceFile.absolutePath}|$fileLength|$fileMtime"
+    val cachedHashHex = synchronized(textureFileHashCacheLock) {
+      textureFileHashCache[statCacheKey]
+    }
+    if (cachedHashHex != null) {
+      val cachedBlob = File(blobsDirectory, "$cachedHashHex$TEXTURE_FILE_SUFFIX")
+      if (tryLinkExistingBlob(cachedBlob, fileLength, destination)) {
+        return
+      }
     }
     val (hashHex, size) = try {
       hashBoundedFile(sourceFile)
     } catch (error: IOException) {
       throw TextureStorageException(error.message ?: "Unable to read a texture source.")
+    }
+    if (size == fileLength) {
+      synchronized(textureFileHashCacheLock) {
+        textureFileHashCache[statCacheKey] = hashHex
+      }
     }
     val blobFile = File(blobsDirectory, "$hashHex$TEXTURE_FILE_SUFFIX")
     if (tryLinkExistingBlob(blobFile, size, destination)) {

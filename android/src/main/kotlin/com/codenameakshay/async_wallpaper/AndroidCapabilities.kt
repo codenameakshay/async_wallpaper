@@ -34,6 +34,12 @@ object AndroidCapabilities {
   private var cachedWallpaperSupported: Boolean? = null
 
   @Volatile
+  private var cachedSettingAllowed: Boolean? = null
+
+  @Volatile
+  private var cachedSettingAllowedAtMs: Long = 0L
+
+  @Volatile
   private var cachedHasLiveWallpaperFeature: Boolean? = null
 
   @Volatile
@@ -55,12 +61,21 @@ object AndroidCapabilities {
   fun clearCache() {
     cachedSnapshot = null
     cachedWallpaperSupported = null
+    cachedSettingAllowed = null
+    cachedSettingAllowedAtMs = 0L
     cachedHasLiveWallpaperFeature = null
     cachedReqGlEsVersion = null
     cachedHasVideoService = null
     cachedHasOpenGlService = null
     cachedSupportsTilt = null
     cachedPerScreenSupport = null
+  }
+
+  /** Invalidates cached wallpaper-allowed policy (e.g. after a SecurityException). */
+  internal fun invalidateSetWallpaperAllowed() {
+    cachedSettingAllowed = null
+    cachedSettingAllowedAtMs = 0L
+    cachedSnapshot = null
   }
 
   /** Returns the cached snapshot when still within its short TTL, without performing any IPC. */
@@ -120,12 +135,20 @@ object AndroidCapabilities {
   }
 
   fun staticWallpaperSupport(context: Context): StaticWallpaperSupport {
+    val supported = cachedWallpaperSupported
+    val allowedCached = cachedSettingAllowed
+    val now = SystemClock.elapsedRealtime()
+    if (supported != null && allowedCached != null && now - cachedSettingAllowedAtMs < SNAPSHOT_TTL_MS) {
+      return StaticWallpaperSupport(supported, allowedCached)
+    }
     val manager = WallpaperManager.getInstance(context.applicationContext)
-    val supported = cachedWallpaperSupported ?: runCatching {
+    val resolvedSupported = supported ?: runCatching {
       manager.isWallpaperSupported
     }.getOrDefault(false).also { cachedWallpaperSupported = it }
-    val allowed = runCatching { manager.isSetWallpaperAllowed }.getOrDefault(false)
-    return StaticWallpaperSupport(supported, allowed)
+    val resolvedAllowed = runCatching { manager.isSetWallpaperAllowed }.getOrDefault(false)
+    cachedSettingAllowed = resolvedAllowed
+    cachedSettingAllowedAtMs = now
+    return StaticWallpaperSupport(resolvedSupported, resolvedAllowed)
   }
 
   fun hasVideoLiveWallpaper(context: Context): Boolean {

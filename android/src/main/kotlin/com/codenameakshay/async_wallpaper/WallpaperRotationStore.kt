@@ -23,15 +23,6 @@ internal data class StoredWallpaperRotationConfig(
 )
 
 internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
-  private data class CachedSources(val raw: String, val list: List<String>)
-  private data class CachedShuffleOrder(val raw: String, val order: List<Int>)
-
-  @Volatile
-  private var cachedSources: CachedSources? = null
-
-  @Volatile
-  private var cachedShuffleOrder: CachedShuffleOrder? = null
-
   constructor(context: Context) : this(
     context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
   )
@@ -282,6 +273,15 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
     const val ORDER_TYPE_SEQUENTIAL = 0
     const val ORDER_TYPE_SHUFFLE = 1
     const val DEFAULT_INTERVAL_MINUTES = 60
+
+    private data class CachedSources(val raw: String, val list: List<String>)
+    private data class CachedShuffleOrder(val raw: String, val order: List<Int>)
+
+    @Volatile
+    private var cachedSources: CachedSources? = null
+
+    @Volatile
+    private var cachedShuffleOrder: CachedShuffleOrder? = null
     const val DEFAULT_ACTIVE_HOURS_START = 6
     const val DEFAULT_ACTIVE_HOURS_END = 23
     private const val PREFS_NAME = "async_wallpaper_rotation"

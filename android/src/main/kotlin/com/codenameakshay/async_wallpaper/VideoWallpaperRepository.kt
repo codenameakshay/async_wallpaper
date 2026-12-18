@@ -341,8 +341,20 @@ class VideoWallpaperRepository(
     var temporaryFile: File? = null
     try {
       temporaryFile = fileSystem.createTempFile(storageDirectory, tempFilePrefix(), TEMP_FILE_SUFFIX)
-      fileSystem.copyAndSync(source, temporaryFile)
-      val metadata = validator.validate(temporaryFile)
+      val metadata = if (fileSystem === DefaultVideoFileSystem && validator === DEFAULT_VALIDATOR) {
+        val streamSha256 = copyStreamAndDigest(source, temporaryFile)
+        val cached = synchronized(validatedStreamCacheLock) {
+          validatedStreamMetadataCache[streamSha256]
+        }
+        cached ?: validator.validate(temporaryFile).also { validated ->
+          synchronized(validatedStreamCacheLock) {
+            validatedStreamMetadataCache[streamSha256] = validated
+          }
+        }
+      } else {
+        fileSystem.copyAndSync(source, temporaryFile)
+        validator.validate(temporaryFile)
+      }
       replacementLock.withLock { fileSystem.replaceAtomically(temporaryFile, destination) }
       onReplaced?.invoke(metadata)
       return PreparedVideo(destination, metadata)
@@ -391,7 +403,21 @@ class VideoWallpaperRepository(
     destination: File,
     cached: VideoFingerprint?,
   ): VideoMetadata? {
-    if (cached == null || cached.validator !== validator || !source.isFile || !destination.isFile) {
+    if (cached == null || cached.validator !== validator) {
+      return null
+    }
+    // O(1) Os.stat fast path: when device, inode, size, and nanosecond mtime all match on both
+    // source and destination, skip canonicalPath resolution and the 128 KiB disk hash read.
+    if (cached.sourceStat != null && cached.targetStat != null && source.path == cached.sourceRawPath) {
+      val currentSourceStat = statFilePrecise(source.path)
+      if (currentSourceStat == cached.sourceStat) {
+        val currentTargetStat = statFilePrecise(destination.path)
+        if (currentTargetStat == cached.targetStat) {
+          return cached.metadata
+        }
+      }
+    }
+    if (!source.isFile || !destination.isFile) {
       return null
     }
     val sourceLength = source.length()
@@ -419,11 +445,14 @@ class VideoWallpaperRepository(
     val canonicalPath = runCatching { source.canonicalPath }.getOrElse { source.absolutePath }
     val lastModified = source.lastModified()
     val sampledHash = computeSampledSha256(source) ?: return null
+    val stat = statFilePrecise(source.path)
     return SourceFileSnapshot(
+      rawPath = source.path,
       canonicalPath = canonicalPath,
       length = length,
       lastModified = lastModified,
       sampledHashHex = sampledHash,
+      stat = stat,
     )
   }
 
@@ -439,12 +468,15 @@ class VideoWallpaperRepository(
       return
     }
     fingerprints[directoryKey] = VideoFingerprint(
+      sourceRawPath = sourceSnapshot.rawPath,
       sourceCanonicalPath = sourceSnapshot.canonicalPath,
       sourceLength = sourceSnapshot.length,
       sourceLastModified = sourceSnapshot.lastModified,
       sampledHashHex = sourceSnapshot.sampledHashHex,
+      sourceStat = sourceSnapshot.stat,
       targetLength = destination.length(),
       targetLastModified = destination.lastModified(),
+      targetStat = statFilePrecise(destination.path),
       metadata = metadata,
       validator = validator,
     )
@@ -559,20 +591,33 @@ class VideoWallpaperRepository(
     return sourcePath == destinationPath
   }
 
+  private data class PreciseFileStat(
+    val dev: Long,
+    val ino: Long,
+    val size: Long,
+    val mtimeSec: Long,
+    val mtimeNsec: Long,
+  )
+
   private data class SourceFileSnapshot(
+    val rawPath: String,
     val canonicalPath: String,
     val length: Long,
     val lastModified: Long,
     val sampledHashHex: String,
+    val stat: PreciseFileStat?,
   )
 
   private data class VideoFingerprint(
+    val sourceRawPath: String,
     val sourceCanonicalPath: String,
     val sourceLength: Long,
     val sourceLastModified: Long,
     val sampledHashHex: String,
+    val sourceStat: PreciseFileStat?,
     val targetLength: Long,
     val targetLastModified: Long,
+    val targetStat: PreciseFileStat?,
     val metadata: VideoMetadata,
     val validator: VideoFileValidator,
   )
@@ -608,6 +653,45 @@ class VideoWallpaperRepository(
     private val pendingSnapshotsByDirectory = mutableMapOf<String, PendingValidationSnapshot>()
     private val activeFingerprintsByDirectory = mutableMapOf<String, VideoFingerprint>()
     private val pendingFingerprintsByDirectory = mutableMapOf<String, VideoFingerprint>()
+    private val validatedStreamCacheLock = Any()
+    private val validatedStreamMetadataCache = object : LinkedHashMap<String, VideoMetadata>(32, 0.75f, true) {
+      override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VideoMetadata>?): Boolean = size > 32
+    }
+
+    private fun statFilePrecise(path: String): PreciseFileStat? {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return null
+      return try {
+        val st = Os.stat(path)
+        val mt = st.st_mtim
+        if (st.st_size <= 0L || mt.tv_nsec == 0L) null else PreciseFileStat(
+          dev = st.st_dev,
+          ino = st.st_ino,
+          size = st.st_size,
+          mtimeSec = mt.tv_sec,
+          mtimeNsec = mt.tv_nsec,
+        )
+      } catch (_: Throwable) {
+        null
+      }
+    }
+
+    private fun copyStreamAndDigest(source: InputStream, destination: File): String {
+      val digest = MessageDigest.getInstance("SHA-256")
+      val buffer = ByteArray(256 * 1024)
+      FileOutputStream(destination).use { output ->
+        while (true) {
+          val read = source.read(buffer)
+          if (read < 0) break
+          if (read > 0) {
+            output.write(buffer, 0, read)
+            digest.update(buffer, 0, read)
+          }
+        }
+        output.flush()
+        output.channel.force(false)
+      }
+      return bytesToHex(digest.digest())
+    }
 
     private fun computeSampledSha256(file: File): String? {
       return runCatching {

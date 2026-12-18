@@ -375,40 +375,42 @@ class StaticWallpaperEngine(
           return null
         }
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        try {
+        val bytes = try {
           FileInputStream(file).use { fis ->
             BitmapFactory.decodeFileDescriptor(fis.fd, null, opts)
+            if (
+              opts.outMimeType != MIME_JPEG ||
+              opts.outWidth != targetWidth ||
+              opts.outHeight != targetHeight
+            ) {
+              return null
+            }
+            fis.channel.position(0L)
+            val orientation = ExifInterface(fis.fd).getAttributeInt(
+              ExifInterface.TAG_ORIENTATION,
+              ExifInterface.ORIENTATION_NORMAL,
+            )
+            if (
+              orientation != ExifInterface.ORIENTATION_NORMAL &&
+              orientation != ExifInterface.ORIENTATION_UNDEFINED
+            ) {
+              return null
+            }
+            fis.channel.position(0L)
+            val result = ByteArray(fileLength.toInt())
+            var offset = 0
+            while (offset < result.size) {
+              val read = fis.read(result, offset, result.size - offset)
+              if (read < 0) break
+              offset += read
+            }
+            if (offset != result.size) return null
+            result
           }
         } catch (_: Exception) {
           return null
         }
-        if (
-          opts.outMimeType != MIME_JPEG ||
-          opts.outWidth != targetWidth ||
-          opts.outHeight != targetHeight
-        ) {
-          return null
-        }
-        val orientation = try {
-          ExifInterface(file.absolutePath).getAttributeInt(
-            ExifInterface.TAG_ORIENTATION,
-            ExifInterface.ORIENTATION_NORMAL,
-          )
-        } catch (_: Exception) {
-          return null
-        }
-        if (
-          orientation != ExifInterface.ORIENTATION_NORMAL &&
-          orientation != ExifInterface.ORIENTATION_UNDEFINED
-        ) {
-          return null
-        }
-        val bytes = try {
-          file.readBytes()
-        } catch (_: Exception) {
-          return null
-        }
-        if (bytes.size.toLong() != fileLength || !verifyJpegIntegrity(bytes)) {
+        if (!verifyJpegIntegrity(bytes)) {
           return null
         }
         bytes
@@ -534,6 +536,9 @@ class StaticWallpaperEngine(
       recordAppliedFlag(manager, flag, returnedId, preparedKey)
       OperationResultPolicy.applied(target)
     } catch (error: Exception) {
+      if (error is SecurityException) {
+        AndroidCapabilities.invalidateSetWallpaperAllowed()
+      }
       OperationResultPolicy.failed(
         target,
         code = errorCodeForApply(error),
@@ -685,10 +690,13 @@ class StaticWallpaperEngine(
     targetHeight: Int,
     flag: Int,
   ): Int {
+    // The stream is already cropped and sized to the exact display canvas (targetWidth x targetHeight).
+    // Passing null for visibleCropHint matches WallpaperRotationEngine and avoids forcing an extra
+    // explicit crop hint pass in WallpaperManagerService.
     return ByteArrayInputStream(encodedBytes, 0, length).use { stream ->
       manager.setStream(
         stream,
-        Rect(0, 0, targetWidth, targetHeight),
+        null,
         true,
         flag,
       )
@@ -705,7 +713,7 @@ class StaticWallpaperEngine(
       WallpaperFastCache.invalidateApplied(flag)
       return
     }
-    val effectiveId = WallpaperFastCache.queryWallpaperId(manager, flag).takeIf { it > 0 } ?: returnedId
+    val effectiveId = returnedId.takeIf { it > 0 } ?: WallpaperFastCache.queryWallpaperId(manager, flag)
     if (effectiveId > 0) {
       WallpaperFastCache.recordApplied(flag, effectiveId, preparedKey)
     } else {

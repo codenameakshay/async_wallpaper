@@ -36,13 +36,21 @@ internal class DisconnectingInputStream(
   }
 
   override fun close() {
-    try {
-      super.close()
-    } finally {
-      if (!eofReached) {
+    if (!eofReached) {
+      // Abort the connection BEFORE closing the underlying stream so Android's OkHttp-backed
+      // FixedLengthSource.close() does not spend up to 100 ms draining a rejected/aborted body.
+      try {
         connection.disconnect()
+      } finally {
+        try {
+          super.close()
+        } catch (_: IOException) {
+          // Socket was already aborted above; ignore close error on aborted stream.
+        }
       }
+      return
     }
+    super.close()
   }
 }
 

@@ -5,6 +5,8 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.system.Os
 import android.util.Log
 import java.io.File
 import java.util.TimeZone
@@ -361,6 +363,16 @@ internal fun dailyScheduleStatus(
   )
 }
 
+private data class CachedDirPresence(
+  val dirPath: String,
+  val entriesRef: List<DailyScheduleEntry>,
+  val mtimeSec: Long,
+  val mtimeNsec: Long,
+)
+
+@Volatile
+private var cachedDirPresence: CachedDirPresence? = null
+
 private fun hasMissingCacheFile(entries: List<DailyScheduleEntry>): Boolean {
   if (entries.isEmpty()) return false
   if (entries.size <= 3) {
@@ -369,6 +381,15 @@ private fun hasMissingCacheFile(entries: List<DailyScheduleEntry>): Boolean {
   val firstParent = File(entries[0].path).parentFile
   if (firstParent != null) {
     val parentPath = firstParent.path
+    // Fast path: if this exact cached schedule list already verified all files present in this
+    // directory and the directory's nanosecond st_mtim has not changed, no entry was deleted/renamed.
+    val cached = cachedDirPresence
+    if (cached != null && cached.entriesRef === entries && cached.dirPath == parentPath) {
+      val stat = statDirectoryMtime(parentPath)
+      if (stat != null && stat.first == cached.mtimeSec && stat.second == cached.mtimeNsec) {
+        return false
+      }
+    }
     var allSameParent = true
     for (i in 1 until entries.size) {
       if (File(entries[i].path).parent != parentPath) {
@@ -377,6 +398,7 @@ private fun hasMissingCacheFile(entries: List<DailyScheduleEntry>): Boolean {
       }
     }
     if (allSameParent) {
+      val preStat = statDirectoryMtime(parentPath)
       val listing = firstParent.list() ?: return true
       val names = HashSet<String>(listing.size * 2)
       for (name in listing) {
@@ -385,10 +407,25 @@ private fun hasMissingCacheFile(entries: List<DailyScheduleEntry>): Boolean {
       for (i in 0 until entries.size) {
         if (File(entries[i].path).name !in names) return true
       }
+      if (preStat != null) {
+        cachedDirPresence = CachedDirPresence(parentPath, entries, preStat.first, preStat.second)
+      }
       return false
     }
   }
   return entries.any { !File(it.path).isFile }
+}
+
+private fun statDirectoryMtime(path: String): Pair<Long, Long>? {
+  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return null
+  return try {
+    val st = Os.stat(path)
+    val mt = st.st_mtim
+    // Only trust stat caching when the filesystem provides sub-second mtime precision.
+    if (mt.tv_nsec == 0L) null else Pair(mt.tv_sec, mt.tv_nsec)
+  } catch (_: Throwable) {
+    null
+  }
 }
 
 /**

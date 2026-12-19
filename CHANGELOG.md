@@ -1,3 +1,7 @@
+## 3.8.1
+
+- Android BOTH applies now recheck both screens inside the wallpaper lock, so a rotation that changes one screen mid-apply can no longer produce a false BOTH success.
+
 ## 3.8.0
 
 End-to-end performance release across Android, iOS, and Dart. The public Dart API is unchanged. See [doc/benchmarks.md](doc/benchmarks.md) for measured Android 15 emulator, Dart VM, and iOS results.

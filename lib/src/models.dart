@@ -67,6 +67,13 @@ class WallpaperSource {
   int? get byteLength => _bytes?.length;
 }
 
+/// Package-internal zero-copy read-only view of [source]'s private byte buffer
+/// for Pigeon wire serialization. Not exported from the public facade.
+Uint8List? internalWallpaperSourceBytesView(WallpaperSource source) {
+  final value = source._bytes;
+  return value?.asUnmodifiableView();
+}
+
 /// How a static wallpaper image should fill a display.
 enum WallpaperScaleMode { centerCrop, fitCenter, center, fill, stretch }
 
@@ -318,7 +325,9 @@ class OpenGlLiveWallpaperRequest {
     this.frameRate = 60,
     this.goToHome = false,
     this.contentTag,
-  }) : _textures = List<WallpaperSource>.unmodifiable(textures);
+  }) : _textures = textures.isEmpty
+           ? const <WallpaperSource>[]
+           : List<WallpaperSource>.unmodifiable(textures);
 
   final String fragmentShader;
   final List<WallpaperSource> _textures;

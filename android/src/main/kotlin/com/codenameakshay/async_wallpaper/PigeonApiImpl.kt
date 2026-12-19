@@ -22,9 +22,12 @@ import androidx.annotation.RequiresApi
 import androidx.core.net.toUri
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 internal fun liveWallpaperScreensSnapshot(
   perScreen: Boolean,
@@ -52,27 +55,49 @@ class PigeonApiImpl(
   context: Context,
   private val operationQueue: OperationQueue = OperationQueue(),
   private val mainHandler: Handler = Handler(Looper.getMainLooper()),
-  private val staticWallpaperEngine: StaticWallpaperEngine = StaticWallpaperEngine(context),
-  private val videoRepository: VideoWallpaperRepository = VideoWallpaperRepository(context.filesDir),
-  private val videoSourceOpener: BoundedSourceOpener = BoundedSourceOpener(
-    context,
-    MAX_VIDEO_SOURCE_BYTES,
-  ),
-  private val textureSourceOpener: BoundedSourceOpener = BoundedSourceOpener(
-    context,
-    ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES,
-  ),
-  private val downloadSourceOpener: BoundedSourceOpener = BoundedSourceOpener(
-    context,
-    MAX_DOWNLOAD_SOURCE_BYTES,
-  ),
+  staticWallpaperEngine: StaticWallpaperEngine? = null,
+  videoRepository: VideoWallpaperRepository? = null,
+  videoSourceOpener: BoundedSourceOpener? = null,
+  textureSourceOpener: BoundedSourceOpener? = null,
+  downloadSourceOpener: BoundedSourceOpener? = null,
 ) : WallpaperApi {
   private val appContext = context.applicationContext
-  private val rotationStore = WallpaperRotationStore(appContext)
-  private val rotationEngine = WallpaperRotationEngine(appContext, rotationStore)
+  private val staticWallpaperEngine: StaticWallpaperEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    staticWallpaperEngine ?: StaticWallpaperEngine(appContext)
+  }
+  private val videoRepository: VideoWallpaperRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    videoRepository ?: VideoWallpaperRepository(appContext.filesDir)
+  }
+  private val videoSourceOpener: BoundedSourceOpener by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    videoSourceOpener ?: BoundedSourceOpener(appContext, MAX_VIDEO_SOURCE_BYTES)
+  }
+  private val textureSourceOpener: BoundedSourceOpener by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    textureSourceOpener ?: BoundedSourceOpener(appContext, ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES)
+  }
+  private val downloadSourceOpener: BoundedSourceOpener by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    downloadSourceOpener ?: BoundedSourceOpener(appContext, MAX_DOWNLOAD_SOURCE_BYTES)
+  }
+  private val rotationStore: WallpaperRotationStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    WallpaperRotationStore(appContext)
+  }
+  private val rotationEngine: WallpaperRotationEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    WallpaperRotationEngine(appContext, rotationStore)
+  }
+  private val readExecutor: OperationQueue = OperationQueue.fixedPool(
+    READ_EXECUTOR_THREADS,
+    "AsyncWallpaper-Read",
+  )
+  private val downloadExecutor: OperationQueue = OperationQueue.fixedPool(
+    DOWNLOAD_EXECUTOR_THREADS,
+    "AsyncWallpaper-Download",
+  )
+  private val recoveryExecutor: OperationQueue = OperationQueue.singleWorker(
+    "AsyncWallpaper-Recovery",
+    Thread.MIN_PRIORITY,
+  )
 
   init {
-    operationQueue.submit(
+    recoveryExecutor.submit(
       operation = { WallpaperRotationRunner.recoverPendingSchedules(appContext) },
       callback = { result ->
         result.exceptionOrNull()?.let { Log.e(TAG, "Rotation schedule recovery failed on plugin attach", it) }
@@ -96,10 +121,13 @@ class PigeonApiImpl(
     }
   }
 
-  /** Ends the plugin-owned queue and releases every Activity reference on engine detach. */
+  /** Ends the plugin-owned execution lanes and releases every Activity reference on engine detach. */
   fun shutdown() {
     activityReference = null
     operationQueue.shutdown()
+    readExecutor.shutdown()
+    downloadExecutor.shutdown()
+    recoveryExecutor.shutdown()
   }
 
   override fun getPlatformVersion(callback: (Result<String>) -> Unit) {
@@ -119,7 +147,14 @@ class PigeonApiImpl(
   }
 
   override fun getCapabilities(callback: (Result<WallpaperCapabilitiesData>) -> Unit) {
-    callback(Result.success(AndroidCapabilities.snapshot(appContext)))
+    AndroidCapabilities.cachedSnapshotIfFresh()?.let { cached ->
+      callback(Result.success(cached))
+      return
+    }
+    readExecutor.submit(
+      operation = { AndroidCapabilities.snapshot(appContext) },
+      callback = { result -> postCallback(callback, result) },
+    )
   }
 
   override fun startWallpaperRotation(
@@ -226,21 +261,24 @@ class PigeonApiImpl(
   override fun getWallpaperRotationStatus(
     callback: (Result<WallpaperRotationStatusData>) -> Unit,
   ) {
-    val status = runCatching {
-      rotationStore.getStatusData()
-    }.getOrElse {
-      Log.e(TAG, "getWallpaperRotationStatus failed", it)
-      WallpaperRotationStatusData(
-        isRunning = false,
-        nextRunEpochMs = 0L,
-        currentIndex = 0L,
-        cachedCount = 0L,
-        totalCount = 0L,
-        lastError = it.message,
-        effectiveIntervalMinutes = 0L,
-      )
-    }
-    callback(Result.success(status))
+    readExecutor.submit(
+      operation = { rotationStore.getStatusData() },
+      callback = { result ->
+        val status = result.getOrElse {
+          Log.e(TAG, "getWallpaperRotationStatus failed", it)
+          WallpaperRotationStatusData(
+            isRunning = false,
+            nextRunEpochMs = 0L,
+            currentIndex = 0L,
+            cachedCount = 0L,
+            totalCount = 0L,
+            lastError = it.message,
+            effectiveIntervalMinutes = 0L,
+          )
+        }
+        postCallback(callback, Result.success(status))
+      },
+    )
   }
 
   override fun rotateWallpaperNow(callback: (Result<Boolean>) -> Unit) {
@@ -295,16 +333,21 @@ class PigeonApiImpl(
   }
 
   override fun getDailyScheduleStatus(callback: (Result<DailyScheduleStatusData>) -> Unit) {
-    val status = runCatching { DailyScheduleRunner.status(appContext) }.getOrElse {
-      Log.e(TAG, "getDailyScheduleStatus failed", it)
-      DailyScheduleStatusData(
-        mode = WallpaperScheduleModeData.NONE,
-        entryCount = 0L,
-        nextSwitchEpochMs = 0L,
-        lastError = it.message,
-      )
-    }
-    callback(Result.success(status))
+    readExecutor.submit(
+      operation = { DailyScheduleRunner.status(appContext) },
+      callback = { result ->
+        val status = result.getOrElse {
+          Log.e(TAG, "getDailyScheduleStatus failed", it)
+          DailyScheduleStatusData(
+            mode = WallpaperScheduleModeData.NONE,
+            entryCount = 0L,
+            nextSwitchEpochMs = 0L,
+            lastError = it.message,
+          )
+        }
+        postCallback(callback, Result.success(status))
+      },
+    )
   }
 
   override fun applyWallpaper(
@@ -348,7 +391,7 @@ class PigeonApiImpl(
       )
       // Opening the preview is a UI operation. Do not replace the active asset in a headless
       // engine that has no way to show the user the system confirmation screen.
-      if (!runOnMainBlocking { currentActivity() != null }) {
+      if (activityReference?.get() == null || !runOnMainBlocking { currentActivity() != null }) {
         return@enqueueOperation OperationResultPolicy.foregroundRequired(target)
       }
       val prepared = prepareVideoAsset(request)
@@ -385,7 +428,7 @@ class PigeonApiImpl(
       )
       // Persisting a renderer configuration is a mutation. Avoid changing it when the requested
       // preview cannot be shown by this headless engine.
-      if (!runOnMainBlocking { currentActivity() != null }) {
+      if (activityReference?.get() == null || !runOnMainBlocking { currentActivity() != null }) {
         return@enqueueOperation OperationResultPolicy.foregroundRequired(target)
       }
       prepareAndOpenOpenGlWallpaper(request)
@@ -409,6 +452,9 @@ class PigeonApiImpl(
 
   override fun openWallpaperChooser(callback: (Result<Boolean>) -> Unit) {
     enqueueBoolean(callback) {
+      if (activityReference?.get() == null) {
+        return@enqueueBoolean false
+      }
       runOnMainBlocking {
         val activity = currentActivity() ?: return@runOnMainBlocking false
         val intent = Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER)
@@ -423,9 +469,12 @@ class PigeonApiImpl(
   }
 
   override fun downloadWallpaper(url: String, callback: (Result<Boolean>) -> Unit) {
-    enqueueBoolean(callback) {
-      downloadToMediaStore(url)
-    }
+    downloadExecutor.submit(
+      operation = { downloadToMediaStore(url) },
+      callback = { result ->
+        postCallback(callback, Result.success(result.getOrDefault(false)))
+      },
+    )
   }
 
   private fun prepareVideoAsset(request: VideoWallpaperRequestData): OperationResultData {
@@ -472,8 +521,30 @@ class PigeonApiImpl(
     }
 
     return try {
-      videoSourceOpener.open(source).use { input ->
-        videoRepository.preparePending(input)
+      if (source.kind == WallpaperSourceKindData.FILE_PATH) {
+        val path = source.filePath?.trim()?.takeIf { it.isNotEmpty() }
+          ?: throw BoundedSourceException(
+            BoundedSourceOpener.ERROR_INVALID_SOURCE,
+            "A file path is required.",
+          )
+        val file = File(path)
+        if (!file.isFile || !file.canRead()) {
+          throw BoundedSourceException(
+            BoundedSourceOpener.ERROR_SOURCE_UNAVAILABLE,
+            "The source file is not readable.",
+          )
+        }
+        if (file.length() > MAX_VIDEO_SOURCE_BYTES) {
+          throw BoundedSourceException(
+            BoundedSourceOpener.ERROR_SOURCE_TOO_LARGE,
+            "The source exceeds the configured byte limit.",
+          )
+        }
+        videoRepository.preparePending(file)
+      } else {
+        videoSourceOpener.open(source).use { input ->
+          videoRepository.preparePending(input)
+        }
       }
       // Preparing changes only an app-private candidate. The user has not selected it yet.
       OperationResultPolicy.awaitingUserConfirmation(target)
@@ -701,7 +772,16 @@ class PigeonApiImpl(
   }
 
   override fun getLiveWallpaperScreens(callback: (Result<LiveWallpaperScreensData>) -> Unit) {
-    callback(runCatching { liveWallpaperScreens() })
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA ||
+      !AndroidCapabilities.supportsPerScreenLiveWallpaper()
+    ) {
+      callback(Result.success(EMPTY_LIVE_WALLPAPER_SCREENS))
+      return
+    }
+    readExecutor.submit(
+      operation = { liveWallpaperScreens() },
+      callback = { result -> postCallback(callback, result) },
+    )
   }
 
   private fun liveWallpaperScreens(): LiveWallpaperScreensData =
@@ -798,17 +878,141 @@ class PigeonApiImpl(
       val source = WallpaperSourceData(kind = WallpaperSourceKindData.URL, url = url)
       val openedSource = downloadSourceOpener.openWithMetadata(source)
       val contentType = openedSource.contentType
-      val downloadedFile = DownloadSourceMaterializer.materialize(openedSource) {
-        File.createTempFile("async-wallpaper-", ".download", appContext.cacheDir)
+      if (!DownloadImageFormat.isAcceptableHttpContentType(contentType)) {
+        openedSource.close()
+        Log.w(
+          TAG,
+          "downloadWallpaper rejected the download before transfer: " +
+            "${DownloadImageFormat.rejectionReason(null, contentType)}.",
+        )
+        return false
       }
-      temporaryFile = downloadedFile
+
+      val resolver = appContext.contentResolver
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val headerBuffer = ByteArray(DOWNLOAD_HEADER_SNIFF_BYTES)
+        var headerLength = 0
+        var reachedEof = false
+        var directStreamedFormat: DownloadImageFormat.Selection? = null
+        var headerBounds = BitmapFactory.Options()
+
+        openedSource.use { opened ->
+          while (headerLength < headerBuffer.size) {
+            val read = opened.input.read(headerBuffer, headerLength, headerBuffer.size - headerLength)
+            if (read < 0) {
+              reachedEof = true
+              break
+            }
+            if (read > 0) {
+              headerLength += read
+            }
+          }
+          if (headerLength == 0) {
+            Log.w(TAG, "downloadWallpaper rejected the download: the response body is empty.")
+            return false
+          }
+          headerBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+          BitmapFactory.decodeByteArray(headerBuffer, 0, headerLength, headerBounds)
+
+          if (headerBounds.outWidth > 0 && headerBounds.outHeight > 0) {
+            val imageFormat = DownloadImageFormat.choose(
+              decodedMimeType = headerBounds.outMimeType,
+              httpContentType = contentType,
+            ) ?: run {
+              Log.w(
+                TAG,
+                "downloadWallpaper rejected the download: " +
+                  "${DownloadImageFormat.rejectionReason(headerBounds.outMimeType, contentType)}.",
+              )
+              return false
+            }
+
+            if (reachedEof) {
+              // Entire image fit inside the header sniff buffer: validate in memory before creating a row.
+              if (!validateDownloadedBytes(headerBuffer, headerLength, headerBounds.outWidth, headerBounds.outHeight)) {
+                Log.w(
+                  TAG,
+                  "downloadWallpaper rejected the download: the ${imageFormat.mimeType} image could not be fully decoded.",
+                )
+                return false
+              }
+            }
+
+            val insertedUri = insertMediaStoreRow(resolver, imageFormat, pending = true) ?: return false
+            uri = insertedUri
+            val written = resolver.openOutputStream(insertedUri)?.use { output ->
+              output.write(headerBuffer, 0, headerLength)
+              if (!reachedEof) {
+                copyStream(opened.input, output)
+              }
+              true
+            } ?: false
+            if (!written) {
+              Log.e(TAG, "downloadWallpaper failed: MediaStore did not open an output stream for the new image row.")
+              return false
+            }
+            directStreamedFormat = imageFormat
+          } else {
+            if (reachedEof) {
+              Log.w(TAG, "downloadWallpaper rejected the download: the image header has no decodable dimensions.")
+              return false
+            }
+            // Rare fallback when image dimensions appear past the initial 64 KiB header chunk.
+            val file = File.createTempFile("async-wallpaper-", ".download", appContext.cacheDir)
+            temporaryFile = file
+            file.outputStream().use { output ->
+              output.write(headerBuffer, 0, headerLength)
+              copyStream(opened.input, output)
+            }
+          }
+        }
+
+        val streamedFormat = directStreamedFormat
+        if (streamedFormat != null) {
+          val pendingUri = uri!!
+          if (!reachedEof) {
+            val validated = resolver.openFileDescriptor(pendingUri, "r")?.use { pfd ->
+              validateDownloadedFileDescriptor(
+                pfd.fileDescriptor,
+                headerBounds.outWidth,
+                headerBounds.outHeight,
+              )
+            } ?: false
+            if (!validated) {
+              Log.w(
+                TAG,
+                "downloadWallpaper rejected the download: the ${streamedFormat.mimeType} image could not be fully decoded.",
+              )
+              return false
+            }
+          }
+          if (!clearMediaStorePending(resolver, pendingUri)) {
+            return false
+          }
+          completed = true
+          return true
+        }
+      } else {
+        openedSource.use { opened ->
+          val file = File.createTempFile("async-wallpaper-", ".download", appContext.cacheDir)
+          temporaryFile = file
+          file.outputStream().use { output ->
+            copyStream(opened.input, output)
+          }
+        }
+      }
+
+      val downloadedFile = temporaryFile ?: return false
       val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
       BitmapFactory.decodeFile(downloadedFile.absolutePath, options)
       if (options.outWidth <= 0 || options.outHeight <= 0) {
         Log.w(TAG, "downloadWallpaper rejected the download: the image header has no decodable dimensions.")
         return false
       }
-      val imageFormat = DownloadImageFormat.choose(options.outMimeType, contentType) ?: run {
+      val imageFormat = DownloadImageFormat.choose(
+        decodedMimeType = options.outMimeType,
+        httpContentType = contentType,
+      ) ?: run {
         Log.w(
           TAG,
           "downloadWallpaper rejected the download: " +
@@ -816,45 +1020,24 @@ class PigeonApiImpl(
         )
         return false
       }
-      // A header can report valid dimensions for a truncated file, so decode once with a bounded
+      // A header can report valid dimensions for a truncated file, so decode once with a small
       // sample size to prove the payload is a complete image before publishing it.
-      val decoded = BitmapFactory.decodeFile(
-        downloadedFile.absolutePath,
-        BitmapFactory.Options().apply {
-          inSampleSize = WallpaperSourceLoader.calculateInSampleSize(
-            options.outWidth,
-            options.outHeight,
-            MAX_DOWNLOAD_DECODED_PIXELS,
-          )
-          inPreferredConfig = Bitmap.Config.ARGB_8888
-        },
-      ) ?: run {
+      if (!validateDownloadedFile(downloadedFile, options.outWidth, options.outHeight)) {
         Log.w(
           TAG,
           "downloadWallpaper rejected the download: the ${imageFormat.mimeType} image could not be fully decoded.",
         )
         return false
       }
-      decoded.recycle()
-      val values = ContentValues().apply {
-        put(
-          MediaStore.Images.Media.DISPLAY_NAME,
-          "wallpaper_${System.currentTimeMillis()}.${imageFormat.extension}",
-        )
-        put(MediaStore.Images.Media.MIME_TYPE, imageFormat.mimeType)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-          put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/AsyncWallpaper")
-          put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-      }
-      val resolver = appContext.contentResolver
-      uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: run {
-        Log.e(TAG, "downloadWallpaper failed: MediaStore did not create a ${imageFormat.mimeType} image row.")
-        return false
-      }
+      val insertedUri = insertMediaStoreRow(
+        resolver,
+        imageFormat,
+        pending = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+      ) ?: return false
+      uri = insertedUri
       val written = downloadedFile.inputStream().use { input ->
-        resolver.openOutputStream(uri!!)?.use { output ->
-          input.copyTo(output)
+        resolver.openOutputStream(insertedUri)?.use { output ->
+          copyStream(input, output)
           true
         } ?: false
       }
@@ -862,17 +1045,8 @@ class PigeonApiImpl(
         Log.e(TAG, "downloadWallpaper failed: MediaStore did not open an output stream for the new image row.")
         return false
       }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val updatedRows = resolver.update(
-          uri!!,
-          ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
-          null,
-          null,
-        )
-        if (updatedRows == 0) {
-          Log.e(TAG, "downloadWallpaper failed: MediaStore updated 0 rows when clearing IS_PENDING.")
-          return false
-        }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !clearMediaStorePending(resolver, insertedUri)) {
+        return false
       }
       completed = true
       true
@@ -885,6 +1059,97 @@ class PigeonApiImpl(
         runCatching { appContext.contentResolver.delete(uri!!, null, null) }
       }
       temporaryFile?.delete()
+    }
+  }
+
+  private fun insertMediaStoreRow(
+    resolver: android.content.ContentResolver,
+    imageFormat: DownloadImageFormat.Selection,
+    pending: Boolean,
+  ): Uri? {
+    val values = ContentValues().apply {
+      put(
+        MediaStore.Images.Media.DISPLAY_NAME,
+        "wallpaper_${System.currentTimeMillis()}_${downloadSequence.incrementAndGet()}.${imageFormat.extension}",
+      )
+      put(MediaStore.Images.Media.MIME_TYPE, imageFormat.mimeType)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/AsyncWallpaper")
+        if (pending) {
+          put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+      }
+    }
+    val inserted = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+    if (inserted == null) {
+      Log.e(TAG, "downloadWallpaper failed: MediaStore did not create a ${imageFormat.mimeType} image row.")
+    }
+    return inserted
+  }
+
+  private fun clearMediaStorePending(
+    resolver: android.content.ContentResolver,
+    uri: Uri,
+  ): Boolean {
+    val updatedRows = resolver.update(
+      uri,
+      ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
+      null,
+      null,
+    )
+    if (updatedRows == 0) {
+      Log.e(TAG, "downloadWallpaper failed: MediaStore updated 0 rows when clearing IS_PENDING.")
+      return false
+    }
+    return true
+  }
+
+  private fun validationDecodeOptions(width: Int, height: Int): BitmapFactory.Options {
+    return BitmapFactory.Options().apply {
+      inSampleSize = WallpaperSourceLoader.calculateInSampleSize(
+        width,
+        height,
+        MAX_DOWNLOAD_VALIDATION_PIXELS,
+      )
+      inPreferredConfig = Bitmap.Config.RGB_565
+    }
+  }
+
+  private fun validateDownloadedBytes(bytes: ByteArray, length: Int, width: Int, height: Int): Boolean {
+    val decoded = BitmapFactory.decodeByteArray(bytes, 0, length, validationDecodeOptions(width, height))
+      ?: return false
+    decoded.recycle()
+    return true
+  }
+
+  private fun validateDownloadedFile(file: File, width: Int, height: Int): Boolean {
+    val decoded = BitmapFactory.decodeFile(file.absolutePath, validationDecodeOptions(width, height))
+      ?: return false
+    decoded.recycle()
+    return true
+  }
+
+  private fun validateDownloadedFileDescriptor(
+    fd: java.io.FileDescriptor,
+    width: Int,
+    height: Int,
+  ): Boolean {
+    val decoded = BitmapFactory.decodeFileDescriptor(fd, null, validationDecodeOptions(width, height))
+      ?: return false
+    decoded.recycle()
+    return true
+  }
+
+  private fun copyStream(input: InputStream, output: OutputStream) {
+    val buffer = ByteArray(DOWNLOAD_COPY_BUFFER_BYTES)
+    while (true) {
+      val read = input.read(buffer)
+      if (read < 0) {
+        break
+      }
+      if (read > 0) {
+        output.write(buffer, 0, read)
+      }
     }
   }
 
@@ -910,15 +1175,9 @@ class PigeonApiImpl(
 
 
   private fun <T> postCallback(callback: (Result<T>) -> Unit, result: Result<T>) {
-    if (Looper.myLooper() == Looper.getMainLooper()) {
-      callback(result)
-      return
-    }
-    if (!mainHandler.post { callback(result) }) {
-      // Handler rejection means there is no main queue to marshal onto; do not lose the exactly
-      // once Pigeon reply. BasicMessageChannel accepts replies from a background thread.
-      callback(result)
-    }
+    // Flutter's BasicMessageChannel Reply.reply() is thread-safe on Android; invoking directly
+    // removes an unnecessary Main-Looper hop per operation.
+    callback(result)
   }
 
   private fun operationFailure(
@@ -1034,11 +1293,22 @@ class PigeonApiImpl(
 
   companion object {
     private const val TAG = "AsyncWallpaper"
+    private const val READ_EXECUTOR_THREADS = 2
+    private const val DOWNLOAD_EXECUTOR_THREADS = 3
     private const val MAX_VIDEO_SOURCE_BYTES = 256L * 1024L * 1024L
-    /** Generous bound for one downloaded wallpaper; validation still happens from a temp file. */
+    /** Generous bound for one downloaded wallpaper. */
     private const val MAX_DOWNLOAD_SOURCE_BYTES = 64L * 1024L * 1024L
-    private const val MAX_DOWNLOAD_DECODED_PIXELS = 16L * 1024L * 1024L
+    private const val MAX_DOWNLOAD_VALIDATION_PIXELS = 128L * 128L
+    private const val DOWNLOAD_HEADER_SNIFF_BYTES = 64 * 1024
+    private const val DOWNLOAD_COPY_BUFFER_BYTES = 128 * 1024
     private const val MAIN_THREAD_WAIT_MILLIS = 10_000L
+    private val downloadSequence = AtomicLong(0L)
+
+    private val EMPTY_LIVE_WALLPAPER_SCREENS = LiveWallpaperScreensData(
+      perScreen = false,
+      home = LiveScreenStateData(showsThisWallpaper = false, contentTag = null),
+      lock = LiveScreenStateData(showsThisWallpaper = false, contentTag = null),
+    )
 
     private const val ERROR_INVALID_REQUEST = "invalid-request"
     private const val ERROR_PERMISSION_DENIED = "permission-denied"

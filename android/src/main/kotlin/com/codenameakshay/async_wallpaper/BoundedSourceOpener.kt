@@ -41,24 +41,46 @@ class BoundedSourceOpener(
     return openWithMetadata(source).input
   }
 
-  /** Opens a source and exposes the response MIME type when the source provides one. */
+  /** Opens a source and exposes the response MIME type and length when the source provides them. */
   internal fun openWithMetadata(source: WallpaperSourceData): OpenedSource {
     return when (source.kind ?: throw invalidSource("A source kind is required.")) {
       WallpaperSourceKindData.URL -> openHttps(requiredText(source.url, "URL"))
-      WallpaperSourceKindData.FILE_PATH -> OpenedSource(openFile(requiredText(source.filePath, "file path")))
-      WallpaperSourceKindData.CONTENT_URI -> OpenedSource(openContentUri(requiredText(source.contentUri, "content URI")))
-      WallpaperSourceKindData.BYTES -> OpenedSource(openBytes(source.bytes ?: throw invalidSource("Source bytes are required.")))
+      WallpaperSourceKindData.FILE_PATH -> {
+        val file = validateFile(requiredText(source.filePath, "file path"))
+        OpenedSource(
+          input = bounded(FileInputStream(file)),
+          contentType = null,
+          contentLength = file.length(),
+        )
+      }
+      WallpaperSourceKindData.CONTENT_URI -> OpenedSource(
+        input = openContentUri(requiredText(source.contentUri, "content URI")),
+        contentType = null,
+        contentLength = -1L,
+      )
+      WallpaperSourceKindData.BYTES -> {
+        val bytes = validateBytes(source.bytes ?: throw invalidSource("Source bytes are required."))
+        OpenedSource(
+          input = bounded(ByteArrayInputStream(bytes)),
+          contentType = null,
+          contentLength = bytes.size.toLong(),
+        )
+      }
     }
   }
 
   /** Reads a bounded source into private memory for OpenGL's URL-only materialization step. */
   fun readBytes(source: WallpaperSourceData): ByteArray {
-    open(source).use { input ->
-      return input.readFullyBounded(maxBytes)
+    if (source.kind == WallpaperSourceKindData.BYTES) {
+      val bytes = validateBytes(source.bytes ?: throw invalidSource("Source bytes are required."))
+      return bytes.copyOf()
+    }
+    openWithMetadata(source).use { opened ->
+      return opened.input.readFullyBounded(maxBytes, opened.contentLength)
     }
   }
 
-  private fun openFile(path: String): InputStream {
+  private fun validateFile(path: String): File {
     val file = File(path)
     if (!file.isFile || !file.canRead()) {
       throw BoundedSourceException(ERROR_SOURCE_UNAVAILABLE, "The source file is not readable.")
@@ -66,7 +88,7 @@ class BoundedSourceOpener(
     if (file.length() > maxBytes) {
       throw tooLarge()
     }
-    return bounded(FileInputStream(file))
+    return file
   }
 
   private fun openContentUri(value: String): InputStream {
@@ -89,18 +111,20 @@ class BoundedSourceOpener(
     return bounded(stream)
   }
 
-  private fun openBytes(bytes: ByteArray): InputStream {
+  private fun validateBytes(bytes: ByteArray): ByteArray {
     if (bytes.isEmpty()) {
       throw invalidSource("Source bytes must not be empty.")
     }
     if (bytes.size.toLong() > maxBytes) {
       throw tooLarge()
     }
-    return bounded(ByteArrayInputStream(bytes))
+    return bytes
   }
 
   private fun openHttps(value: String): OpenedSource {
-    var currentUri = parseHttpsUri(value)
+    val initialUri = parseHttpsUri(value)
+
+    var currentUri = initialUri
     var redirects = 0
     while (true) {
       val connection = try {
@@ -126,7 +150,7 @@ class BoundedSourceOpener(
           } catch (error: IllegalArgumentException) {
             throw BoundedSourceException(ERROR_INVALID_URL, "The source URL redirected to an invalid URL.", error)
           }
-          connection.disconnect()
+          drainAndCloseForKeepAlive(connection)
           currentUri = redirectedUri
           redirects += 1
           continue
@@ -134,15 +158,18 @@ class BoundedSourceOpener(
         if (status !in HTTP_SUCCESS_START..HTTP_SUCCESS_END) {
           throw BoundedSourceException(ERROR_HTTP_STATUS, "The source server returned HTTP $status.")
         }
-        if (connection.contentLengthLong > maxBytes) {
+        val contentLength = connection.contentLengthLong
+        if (contentLength > maxBytes) {
           throw tooLarge()
         }
+        val contentType = connection.contentType
+        val rawStream: InputStream = bounded(
+          DisconnectingInputStream(connection.inputStream, connection),
+        )
         return OpenedSource(
-          DisconnectingInputStream(
-            bounded(connection.inputStream),
-            connection,
-          ),
-          connection.contentType,
+          input = rawStream,
+          contentType = contentType,
+          contentLength = contentLength,
         )
       } catch (error: IOException) {
         connection.disconnect()
@@ -179,14 +206,19 @@ class BoundedSourceOpener(
     BoundedSourceException(ERROR_SOURCE_TOO_LARGE, "The source exceeds the configured byte limit.")
   }
 
-  private fun InputStream.readFullyBounded(limit: Long): ByteArray {
-    val output = java.io.ByteArrayOutputStream()
+  private fun InputStream.readFullyBounded(limit: Long, contentLengthHint: Long = -1L): ByteArray {
+    val initialCapacity = if (contentLengthHint in 1L..limit && contentLengthHint <= Int.MAX_VALUE) {
+      contentLengthHint.toInt()
+    } else {
+      DEFAULT_INITIAL_BUFFER_SIZE
+    }
+    val output = DirectByteArrayOutputStream(initialCapacity)
     val buffer = ByteArray(BUFFER_SIZE)
     var total = 0L
     while (true) {
       val count = read(buffer)
       if (count < 0) {
-        return output.toByteArray()
+        return output.toExactByteArray()
       }
       total += count.toLong()
       if (total > limit) {
@@ -214,13 +246,18 @@ class BoundedSourceOpener(
     private const val HTTP_SUCCESS_END = 299
     private const val HTTP_REDIRECT_START = 300
     private const val HTTP_REDIRECT_END = 399
-    private const val BUFFER_SIZE = 8 * 1024
+    private const val BUFFER_SIZE = 128 * 1024
+    private const val DEFAULT_INITIAL_BUFFER_SIZE = 64 * 1024
   }
 
   internal class OpenedSource(
     val input: InputStream,
     val contentType: String? = null,
+    val contentLength: Long = -1L,
   ) : Closeable {
+    val httpContentType: String?
+      get() = contentType
+
     override fun close() = input.close()
   }
 }

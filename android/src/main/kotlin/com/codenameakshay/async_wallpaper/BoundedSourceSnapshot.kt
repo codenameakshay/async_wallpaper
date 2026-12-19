@@ -41,5 +41,5 @@ internal object BoundedSourceSnapshot {
     }
   }
 
-  private const val BUFFER_SIZE = 8 * 1024
+  private const val BUFFER_SIZE = 128 * 1024
 }

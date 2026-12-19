@@ -127,13 +127,27 @@ object ShaderProgramValidator {
     if (shader == null) {
       return invalid(ErrorCode.SHADER_MAIN_MISSING, "A fragment shader with void main() is required.")
     }
-    if (shader.toByteArray(Charsets.UTF_8).size > MAX_FRAGMENT_SHADER_BYTES) {
+    if (exceedsUtf8ByteLimit(shader, MAX_FRAGMENT_SHADER_BYTES)) {
       return invalid(
         ErrorCode.SHADER_SOURCE_TOO_LARGE,
         "Fragment shader source exceeds $MAX_FRAGMENT_SHADER_BYTES UTF-8 bytes.",
       )
     }
 
+    val textureCount = request.textures.size
+    val cacheKey = ShaderBodyCacheKey(shader, textureCount)
+    synchronized(shaderBodyCacheLock) {
+      shaderBodyCache[cacheKey]
+    }?.let { return it }
+
+    val result = validateShaderBody(shader, textureCount)
+    synchronized(shaderBodyCacheLock) {
+      shaderBodyCache[cacheKey] = result
+    }
+    return result
+  }
+
+  private fun validateShaderBody(shader: String, suppliedTextureCount: Int): Result {
     val uncommented = stripComments(shader)
       ?: return invalid(ErrorCode.SHADER_INVALID_COMMENT, "Fragment shader contains an unterminated block comment.")
     if (!MAIN_ENTRY_POINT.containsMatchIn(uncommented)) {
@@ -143,9 +157,39 @@ object ShaderProgramValidator {
     validateDirectives(uncommented)?.let { return Result.Invalid(it) }
     validateForbiddenConstructs(uncommented)?.let { return Result.Invalid(it) }
     validateLoops(uncommented)?.let { return Result.Invalid(it) }
-    validateUniforms(uncommented, request.textures.size)?.let { return Result.Invalid(it) }
+    validateUniforms(uncommented, suppliedTextureCount)?.let { return Result.Invalid(it) }
 
     return Result.Valid
+  }
+
+  private fun exceedsUtf8ByteLimit(source: String, limit: Int): Boolean {
+    val length = source.length
+    if (length <= limit / 3) {
+      return false
+    }
+    if (length > limit) {
+      return true
+    }
+    var bytes = 0
+    var index = 0
+    while (index < length) {
+      val code = source[index].code
+      bytes += when {
+        code < 0x80 -> 1
+        code < 0x800 -> 2
+        code in 0xD800..0xDBFF && index + 1 < length && source[index + 1].code in 0xDC00..0xDFFF -> {
+          index += 1
+          4
+        }
+        code in 0xD800..0xDFFF -> 1
+        else -> 3
+      }
+      if (bytes > limit) {
+        return true
+      }
+      index += 1
+    }
+    return false
   }
 
   private fun validateTextures(textures: List<TextureInput>): ValidationError? {
@@ -445,15 +489,34 @@ object ShaderProgramValidator {
   }
 
   private fun stripComments(source: String): String? {
-    val result = StringBuilder(source.length)
-    var index = 0
-    while (index < source.length) {
-      if (source[index] == '/' && index + 1 < source.length) {
+    var slashIndex = source.indexOf('/')
+    if (slashIndex < 0) {
+      return source
+    }
+    val length = source.length
+    var hasComment = false
+    while (slashIndex >= 0 && slashIndex + 1 < length) {
+      val next = source[slashIndex + 1]
+      if (next == '/' || next == '*') {
+        hasComment = true
+        break
+      }
+      slashIndex = source.indexOf('/', slashIndex + 1)
+    }
+    if (!hasComment) {
+      return source
+    }
+
+    val result = StringBuilder(length)
+    result.append(source, 0, slashIndex)
+    var index = slashIndex
+    while (index < length) {
+      if (source[index] == '/' && index + 1 < length) {
         when (source[index + 1]) {
           '/' -> {
             result.append(' ').append(' ')
             index += 2
-            while (index < source.length && source[index] != '\n') {
+            while (index < length && source[index] != '\n') {
               result.append(' ')
               index += 1
             }
@@ -463,8 +526,8 @@ object ShaderProgramValidator {
             result.append(' ').append(' ')
             index += 2
             var closed = false
-            while (index < source.length) {
-              if (source[index] == '*' && index + 1 < source.length && source[index + 1] == '/') {
+            while (index < length) {
+              if (source[index] == '*' && index + 1 < length && source[index + 1] == '/') {
                 result.append(' ').append(' ')
                 index += 2
                 closed = true
@@ -532,6 +595,23 @@ object ShaderProgramValidator {
     "u_offset" to "vec2",
     "u_tilt" to "vec2",
   )
+
+  private data class ShaderBodyCacheKey(
+    val fragmentShader: String,
+    val textureCount: Int,
+  )
+
+  private const val SHADER_BODY_CACHE_MAX_ENTRIES = 64
+  private val shaderBodyCacheLock = Any()
+  private val shaderBodyCache = object : LinkedHashMap<ShaderBodyCacheKey, Result>(
+    SHADER_BODY_CACHE_MAX_ENTRIES + 1,
+    0.75f,
+    true,
+  ) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ShaderBodyCacheKey, Result>): Boolean {
+      return size > SHADER_BODY_CACHE_MAX_ENTRIES
+    }
+  }
 
   private const val PORTABLE_LOOP_INT_MIN = -255L
   private const val PORTABLE_LOOP_INT_MAX = 255L

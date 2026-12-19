@@ -2,6 +2,44 @@ import 'package:async_wallpaper/pigeon_impl_api.dart';
 
 import 'models.dart';
 
+WallpaperSourceData _wallpaperSourceToWireData(WallpaperSource source) {
+  final url = source.url;
+  if (url != null) {
+    return WallpaperSourceData(kind: WallpaperSourceKindData.url, url: url);
+  }
+
+  final filePath = source.filePath;
+  if (filePath != null) {
+    return WallpaperSourceData(
+      kind: WallpaperSourceKindData.filePath,
+      filePath: filePath,
+    );
+  }
+
+  final contentUri = source.contentUri;
+  if (contentUri != null) {
+    return WallpaperSourceData(
+      kind: WallpaperSourceKindData.contentUri,
+      contentUri: contentUri,
+    );
+  }
+
+  // Pigeon's StandardMessageCodec only reads bytes into WriteBuffer without
+  // mutating them. For unmodified WallpaperSource instances, hand it a
+  // zero-copy unmodifiable view of the already defensively copied buffer.
+  final bytes = source.runtimeType == WallpaperSource
+      ? internalWallpaperSourceBytesView(source)
+      : source.bytes;
+  if (bytes != null) {
+    return WallpaperSourceData(
+      kind: WallpaperSourceKindData.bytes,
+      bytes: bytes,
+    );
+  }
+
+  throw StateError('WallpaperSource does not contain a supported source kind.');
+}
+
 /// Converts a domain source into its Pigeon transport representation.
 WallpaperSourceData wallpaperSourceToData(WallpaperSource source) {
   final url = source.url;
@@ -263,11 +301,52 @@ VideoWallpaperRequestData videoWallpaperRequestToData(
 OpenGlWallpaperRequestData openGlWallpaperRequestToData(
   OpenGlLiveWallpaperRequest request,
 ) {
+  final textures = request.textures;
   return OpenGlWallpaperRequestData(
     fragmentShader: request.fragmentShader,
-    textures: request.textures
-        .map<WallpaperSourceData?>(wallpaperSourceToData)
-        .toList(growable: false),
+    textures: List<WallpaperSourceData?>.generate(
+      textures.length,
+      (index) => wallpaperSourceToData(textures[index]),
+      growable: false,
+    ),
+    target: wallpaperTargetToData(request.target),
+    frameRate: request.frameRate,
+    contentTag: request.contentTag,
+  );
+}
+
+StaticWallpaperRequestData _staticWallpaperRequestToWireData(
+  StaticWallpaperRequest request,
+) {
+  return StaticWallpaperRequestData(
+    source: _wallpaperSourceToWireData(request.source),
+    target: wallpaperTargetToData(request.target),
+    scaleMode: wallpaperScaleModeToData(request.scaleMode),
+    strategy: wallpaperApplyStrategyToData(request.strategy),
+  );
+}
+
+VideoWallpaperRequestData _videoWallpaperRequestToWireData(
+  VideoWallpaperRequest request,
+) {
+  return VideoWallpaperRequestData(
+    source: _wallpaperSourceToWireData(request.source),
+    target: wallpaperTargetToData(request.target),
+    scaleMode: wallpaperScaleModeToData(request.scaleMode),
+  );
+}
+
+OpenGlWallpaperRequestData _openGlWallpaperRequestToWireData(
+  OpenGlLiveWallpaperRequest request,
+) {
+  final textures = request.textures;
+  return OpenGlWallpaperRequestData(
+    fragmentShader: request.fragmentShader,
+    textures: List<WallpaperSourceData?>.generate(
+      textures.length,
+      (index) => _wallpaperSourceToWireData(textures[index]),
+      growable: false,
+    ),
     target: wallpaperTargetToData(request.target),
     frameRate: request.frameRate,
     contentTag: request.contentTag,
@@ -319,7 +398,7 @@ class PigeonWallpaperClient implements WallpaperClient {
     StaticWallpaperRequest request,
   ) async {
     return operationResultFromData(
-      await _api.applyWallpaper(staticWallpaperRequestToData(request)),
+      await _api.applyWallpaper(_staticWallpaperRequestToWireData(request)),
       expectedTarget: request.target,
     );
   }
@@ -329,7 +408,9 @@ class PigeonWallpaperClient implements WallpaperClient {
     VideoWallpaperRequest request,
   ) async {
     return operationResultFromData(
-      await _api.prepareVideoWallpaper(videoWallpaperRequestToData(request)),
+      await _api.prepareVideoWallpaper(
+        _videoWallpaperRequestToWireData(request),
+      ),
       expectedTarget: request.target,
     );
   }
@@ -339,7 +420,9 @@ class PigeonWallpaperClient implements WallpaperClient {
     VideoWallpaperRequest request,
   ) async {
     return operationResultFromData(
-      await _api.openLiveWallpaperPreview(videoWallpaperRequestToData(request)),
+      await _api.openLiveWallpaperPreview(
+        _videoWallpaperRequestToWireData(request),
+      ),
       expectedTarget: request.target,
     );
   }
@@ -349,7 +432,9 @@ class PigeonWallpaperClient implements WallpaperClient {
     OpenGlLiveWallpaperRequest request,
   ) async {
     return operationResultFromData(
-      await _api.applyOpenGlWallpaper(openGlWallpaperRequestToData(request)),
+      await _api.applyOpenGlWallpaper(
+        _openGlWallpaperRequestToWireData(request),
+      ),
       expectedTarget: request.target,
     );
   }

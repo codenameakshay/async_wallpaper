@@ -3,14 +3,30 @@ package com.codenameakshay.async_wallpaper
 import android.app.WallpaperManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.system.ErrnoException
+import android.system.Os
 import android.util.Log
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.withLock
 
 /** Why a rotation start did or did not take effect, so callers can roll back only when needed. */
@@ -165,7 +181,9 @@ internal class WallpaperRotationEngine(
     }
   }
 
-  fun applyNextWallpaper(): Boolean {
+  fun applyNextWallpaper(): Boolean = applyNextWallpaper(updateIntervalNextRun = false)
+
+  internal fun applyNextWallpaper(updateIntervalNextRun: Boolean): Boolean {
     return WallpaperRotationCoordinator.withLock {
       val config = store.getConfig()
       if (config == null || config.localSources.isEmpty()) {
@@ -175,11 +193,15 @@ internal class WallpaperRotationEngine(
 
       val sourceCount = config.localSources.size
       val basePosition = positiveModulo(store.getCurrentIndex(), sourceCount)
-      val order = resolveOrder(config, sourceCount)
+      val shuffleOrder = if (config.orderType == WallpaperRotationStore.ORDER_TYPE_SHUFFLE) {
+        resolveShuffleOrder(sourceCount)
+      } else {
+        null
+      }
 
       for (offset in 0 until sourceCount) {
         val position = (basePosition + offset) % sourceCount
-        val sourceIndex = order[position]
+        val sourceIndex = shuffleOrder?.get(position) ?: position
         val path = config.localSources[sourceIndex]
         if (applyPathToWallpaper(path, config.target)) {
           val nextPosition = (position + 1) % sourceCount
@@ -190,13 +212,22 @@ internal class WallpaperRotationEngine(
           } else {
             null
           }
-          store.setCurrentIndexAndShuffleOrder(nextPosition, nextShuffleOrder)
-          store.setLastError(null)
+          val nextRunEpochMs = if (updateIntervalNextRun && config.enableIntervalTrigger) {
+            System.currentTimeMillis() + config.intervalMinutes.toLong() * 60_000L
+          } else {
+            null
+          }
+          store.recordApplied(nextPosition, nextShuffleOrder, nextRunEpochMs)
           return@withLock true
         }
       }
 
-      store.setLastError("Failed to apply wallpaper from cached playlist.")
+      val nextRunEpochMs = if (updateIntervalNextRun && config.enableIntervalTrigger) {
+        System.currentTimeMillis() + config.intervalMinutes.toLong() * 60_000L
+      } else {
+        null
+      }
+      store.recordApplyFailure("Failed to apply wallpaper from cached playlist.", nextRunEpochMs)
       false
     }
   }
@@ -207,10 +238,7 @@ internal class WallpaperRotationEngine(
     }
   }
 
-  private fun resolveOrder(config: StoredWallpaperRotationConfig, sourceCount: Int): List<Int> {
-    if (config.orderType != WallpaperRotationStore.ORDER_TYPE_SHUFFLE) {
-      return List(sourceCount) { it }
-    }
+  private fun resolveShuffleOrder(sourceCount: Int): List<Int> {
     val savedOrder = store.getShuffleOrder()
     if (savedOrder.isPermutationOf(sourceCount)) {
       return savedOrder
@@ -226,7 +254,15 @@ internal class WallpaperRotationEngine(
     if (this.size != size) {
       return false
     }
-    return toSet().size == size && all { index -> index in 0 until size }
+    val seen = BooleanArray(size)
+    for (i in 0 until size) {
+      val index = this[i]
+      if (index !in 0 until size || seen[index]) {
+        return false
+      }
+      seen[index] = true
+    }
+    return true
   }
 
   private fun generateShuffleOrder(sourceCount: Int): List<Int> {
@@ -236,37 +272,288 @@ internal class WallpaperRotationEngine(
   }
 
   private fun prepareLocalFiles(sources: List<RotationSourceData?>): PreparedRotationGeneration? =
-    prepareRotationGeneration(getRotationCacheDirectory()) { stagingDir -> cacheSources(sources, stagingDir) }
+    prepareRotationGeneration(getRotationCacheDirectory()) { stagingDir ->
+      cacheSourcesBatch(
+        sources = sources,
+        stagingDir = stagingDir,
+        fileNameForIndex = { index -> "wallpaper_$index.jpg" },
+        failFast = false,
+      )
+    }
 
-  /** Caches every loadable source into [cacheDir] and returns the cached file names. */
-  private fun cacheSources(sources: List<RotationSourceData?>, cacheDir: File): List<String> {
-    val prepared = mutableListOf<String>()
-    sources.forEachIndexed { index, sourceData ->
-      val targetFile = File(cacheDir, "wallpaper_$index.jpg")
-      if (cacheRotationSource(sourceData, targetFile)) {
-        prepared.add(targetFile.name)
+  /**
+   * Caches a batch of rotation or daily-schedule sources into [stagingDir] using a bounded
+   * parallel pool, a 2-permit decode/compress semaphore, intra-playlist deduplication, and a
+   * cross-generation blob cache for local files.
+   *
+   * Returns cached filenames in original index order, or an empty list if [failFast] is true and
+   * any source fails.
+   */
+  internal fun cacheSourcesBatch(
+    sources: List<RotationSourceData?>,
+    stagingDir: File,
+    fileNameForIndex: (Int) -> String,
+    failFast: Boolean,
+  ): List<String> {
+    if (sources.isEmpty()) {
+      return emptyList()
+    }
+    if (failFast) {
+      for (i in 0 until sources.size) {
+        val sourceData = sources[i]
+        val trimmed = sourceData?.source?.trim().orEmpty()
+        val type = sourceData?.sourceType
+        if (trimmed.isEmpty() || type == null) {
+          return emptyList()
+        }
+        if (type == RotationSourceTypeData.FILE) {
+          val file = File(trimmed)
+          if (!file.isFile || !file.canRead()) {
+            return emptyList()
+          }
+        }
+      }
+    }
+
+    val (canvasW, canvasH) = BitmapTransformer.wallpaperCanvasSize(appContext)
+    if (sources.size == 1) {
+      val sourceData = sources[0]
+      val trimmed = sourceData?.source?.trim().orEmpty()
+      val type = sourceData?.sourceType
+      if (trimmed.isEmpty() || type == null) {
+        return emptyList()
+      }
+      val fileName = fileNameForIndex(0)
+      val targetFile = File(stagingDir, fileName)
+      return if (cacheSingleSource(type, trimmed, targetFile, canvasW, canvasH, failFast, null)) {
+        listOf(fileName)
+      } else {
+        emptyList()
+      }
+    }
+
+    val failed = AtomicBoolean(false)
+    val inFlight = ConcurrentHashMap<String, CompletableFuture<File?>>()
+    val results = arrayOfNulls<String>(sources.size)
+    val futures = ArrayList<Future<Boolean>>(sources.size)
+
+    for (index in 0 until sources.size) {
+      val sourceData = sources[index]
+      val fileName = fileNameForIndex(index)
+      futures.add(
+        cacheExecutor.submit(
+          Callable {
+            if (failFast && failed.get()) {
+              return@Callable false
+            }
+            val trimmed = sourceData?.source?.trim().orEmpty()
+            val type = sourceData?.sourceType
+            if (trimmed.isEmpty() || type == null) {
+              if (failFast) failed.set(true)
+              return@Callable false
+            }
+            val targetFile = File(stagingDir, fileName)
+            // Only deduplicate identical local FILE sources before loading. Repeated URL sources
+            // (e.g. random image endpoints like picsum.photos) must fetch independently per slot.
+            val dedupKey = if (type == RotationSourceTypeData.FILE) {
+              val sourceFile = File(trimmed)
+              if (sourceFile.isFile) {
+                "FILE:${sourceFile.absolutePath}:${sourceFile.length()}:${sourceFile.lastModified()}"
+              } else {
+                null
+              }
+            } else {
+              null
+            }
+            if (dedupKey == null) {
+              val ok = if (failFast && failed.get()) {
+                false
+              } else {
+                cacheSingleSource(type, trimmed, targetFile, canvasW, canvasH, failFast, failed)
+              }
+              if (ok) {
+                results[index] = fileName
+                return@Callable true
+              }
+              if (failFast) failed.set(true)
+              return@Callable false
+            }
+            val promise = CompletableFuture<File?>()
+            val existing = inFlight.putIfAbsent(dedupKey, promise)
+            if (existing == null) {
+              var produced: File? = null
+              try {
+                if (!(failFast && failed.get())) {
+                  if (cacheSingleSource(type, trimmed, targetFile, canvasW, canvasH, failFast, failed)) {
+                    produced = targetFile
+                  }
+                }
+              } finally {
+                promise.complete(produced)
+              }
+              if (produced != null) {
+                results[index] = fileName
+                true
+              } else {
+                if (failFast) failed.set(true)
+                false
+              }
+            } else {
+              val masterFile = try {
+                existing.get()
+              } catch (_: Exception) {
+                null
+              }
+              if (masterFile == null || (failFast && failed.get())) {
+                if (failFast) failed.set(true)
+                false
+              } else {
+                val linked = runCatching {
+                  linkOrCopy(masterFile, targetFile)
+                  true
+                }.getOrElse {
+                  Log.e(TAG, "Failed to link duplicate cached wallpaper", it)
+                  false
+                }
+                if (linked) {
+                  results[index] = fileName
+                  true
+                } else {
+                  if (failFast) failed.set(true)
+                  false
+                }
+              }
+            }
+          },
+        ),
+      )
+    }
+
+    var anyFailed = false
+    for (i in 0 until futures.size) {
+      val future = futures[i]
+      if (failFast && failed.get()) {
+        if (future.isCancelled || future.cancel(false)) {
+          anyFailed = true
+          continue
+        }
+      }
+      val ok = try {
+        future.get()
+      } catch (_: Exception) {
+        false
+      }
+      if (!ok) {
+        anyFailed = true
+        if (failFast) {
+          failed.set(true)
+          for (j in i + 1 until futures.size) {
+            futures[j].cancel(false)
+          }
+        }
+      }
+    }
+
+    if (failFast && (anyFailed || failed.get())) {
+      return emptyList()
+    }
+    val prepared = ArrayList<String>(sources.size)
+    for (name in results) {
+      if (name != null) {
+        prepared.add(name)
       }
     }
     return prepared
   }
 
   /** Caches one URL or file source as a display-sized JPEG at [targetFile]. */
-  fun cacheRotationSource(sourceData: RotationSourceData?, targetFile: File): Boolean {
+  fun cacheRotationSource(
+    sourceData: RotationSourceData?,
+    targetFile: File,
+    canvasWidth: Int? = null,
+    canvasHeight: Int? = null,
+  ): Boolean {
     val source = sourceData?.source?.trim().orEmpty()
-    if (source.isEmpty()) {
+    val type = sourceData?.sourceType
+    if (source.isEmpty() || type == null) {
       return false
     }
-    return when (sourceData?.sourceType) {
-      RotationSourceTypeData.URL -> cacheSource(
-        WallpaperSourceData(kind = WallpaperSourceKindData.URL, url = source),
-        targetFile,
-      )
-      RotationSourceTypeData.FILE -> cacheSource(
-        WallpaperSourceData(kind = WallpaperSourceKindData.FILE_PATH, filePath = source),
-        targetFile,
-      )
-      null -> false
+    val (width, height) = if (canvasWidth != null && canvasHeight != null) {
+      canvasWidth to canvasHeight
+    } else {
+      BitmapTransformer.wallpaperCanvasSize(appContext)
     }
+    return cacheSingleSource(type, source, targetFile, width, height, failFast = false, failed = null)
+  }
+
+  private fun cacheSingleSource(
+    type: RotationSourceTypeData,
+    trimmed: String,
+    targetFile: File,
+    canvasW: Int,
+    canvasH: Int,
+    failFast: Boolean,
+    failed: AtomicBoolean?,
+  ): Boolean {
+    if (failFast && failed?.get() == true) {
+      return false
+    }
+    var blobDir: File? = null
+    var blobFile: File? = null
+    if (type == RotationSourceTypeData.FILE) {
+      val sourceFile = File(trimmed)
+      if (!sourceFile.isFile || !sourceFile.canRead()) {
+        Log.e(
+          TAG,
+          "Failed to cache rotation wallpaper: ${
+            logSafeSourceLabel(WallpaperSourceData(kind = WallpaperSourceKindData.FILE_PATH, filePath = trimmed))
+          }",
+        )
+        return false
+      }
+      val key = sha256Hex("${sourceFile.absolutePath}|${sourceFile.length()}|${sourceFile.lastModified()}|${canvasW}x${canvasH}")
+      blobDir = File(appContext.cacheDir, BLOB_CACHE_DIR_NAME)
+      blobFile = File(blobDir, "$key.jpg")
+      if (blobFile.isFile && blobFile.length() > 0L) {
+        val hit = runCatching {
+          linkOrCopy(blobFile, targetFile)
+          blobFile.setLastModified(System.currentTimeMillis())
+          true
+        }.getOrDefault(false)
+        if (hit) {
+          return true
+        }
+      }
+    }
+
+    val wallpaperSource = when (type) {
+      RotationSourceTypeData.URL -> WallpaperSourceData(kind = WallpaperSourceKindData.URL, url = trimmed)
+      RotationSourceTypeData.FILE -> WallpaperSourceData(kind = WallpaperSourceKindData.FILE_PATH, filePath = trimmed)
+    }
+
+    if (failFast && failed?.get() == true) {
+      return false
+    }
+    try {
+      decodePermits.acquire()
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+      return false
+    }
+    val cached = try {
+      if (failFast && failed?.get() == true) {
+        false
+      } else {
+        cacheSource(wallpaperSource, targetFile, canvasW, canvasH)
+      }
+    } finally {
+      decodePermits.release()
+    }
+
+    if (cached && blobDir != null && blobFile != null) {
+      storeInBlobCache(targetFile, blobDir, blobFile)
+    }
+    return cached
   }
 
   /**
@@ -274,11 +561,21 @@ internal class WallpaperRotationEngine(
    * HTTPS-only, redirect, content-type, encoded-size, and decoded-pixel policy as every other
    * wallpaper path.
    */
-  private fun cacheSource(source: WallpaperSourceData, targetFile: File): Boolean {
+  private fun cacheSource(
+    source: WallpaperSourceData,
+    targetFile: File,
+    canvasWidth: Int,
+    canvasHeight: Int,
+  ): Boolean {
     return runCatching {
-      val bitmap = sourceLoader.load(source)
+      val bitmap = sourceLoader.load(
+        source,
+        canvasWidth,
+        canvasHeight,
+        WallpaperScaleModeData.CENTER_CROP,
+      )
       try {
-        writeCachedJpeg(bitmap, targetFile)
+        writeCachedJpeg(bitmap, targetFile, canvasWidth, canvasHeight)
       } finally {
         if (!bitmap.isRecycled) {
           bitmap.recycle()
@@ -292,17 +589,20 @@ internal class WallpaperRotationEngine(
   }
 
   /** Center-crops to the display size, then persists a JPEG cache entry. */
-  private fun writeCachedJpeg(bitmap: Bitmap, targetFile: File) {
-    val (width, height) = BitmapTransformer.wallpaperCanvasSize(appContext)
-    val output = BitmapTransformer.transform(
-      bitmap = bitmap,
-      mode = WallpaperScaleModeData.CENTER_CROP,
-      targetWidth = width,
-      targetHeight = height,
-    )
+  private fun writeCachedJpeg(bitmap: Bitmap, targetFile: File, width: Int, height: Int) {
+    val output = if (bitmap.width == width && bitmap.height == height && !bitmap.hasAlpha()) {
+      bitmap
+    } else {
+      BitmapTransformer.transform(
+        bitmap = bitmap,
+        mode = WallpaperScaleModeData.CENTER_CROP,
+        targetWidth = width,
+        targetHeight = height,
+      )
+    }
 
     try {
-      FileOutputStream(targetFile).use { stream ->
+      BufferedOutputStream(FileOutputStream(targetFile), STREAM_BUFFER_BYTES).use { stream ->
         requireSuccessfulBitmapCompression(output.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream))
       }
     } finally {
@@ -312,11 +612,97 @@ internal class WallpaperRotationEngine(
     }
   }
 
+  private fun storeInBlobCache(sourceFile: File, blobDir: File, blobFile: File) {
+    runCatching {
+      if (!blobDir.exists() && !blobDir.mkdirs()) return
+      val temp = File(blobDir, ".tmp-${UUID.randomUUID()}.jpg")
+      try {
+        linkOrCopy(sourceFile, temp)
+        if (!temp.renameTo(blobFile)) {
+          temp.delete()
+        } else {
+          trimBlobCache(blobDir)
+        }
+      } catch (_: Exception) {
+        temp.delete()
+      }
+    }
+  }
+
+  private fun trimBlobCache(blobDir: File) {
+    synchronized(blobEvictionLock) {
+      val files = blobDir.listFiles { file ->
+        file.isFile && !file.name.startsWith(".tmp-") && file.name.endsWith(".jpg")
+      } ?: return
+      if (files.size <= MAX_BLOB_CACHE_ENTRIES) {
+        return
+      }
+      files.sortBy { it.lastModified() }
+      val excess = files.size - MAX_BLOB_CACHE_ENTRIES
+      for (i in 0 until excess) {
+        files[i].delete()
+      }
+    }
+  }
+
+  private fun linkOrCopy(source: File, destination: File) {
+    if (destination.exists()) {
+      destination.delete()
+    }
+    try {
+      Os.link(source.absolutePath, destination.absolutePath)
+      return
+    } catch (_: ErrnoException) {
+      // Cross-filesystem (EXDEV) or unsupported filesystem; fall back to channel copy.
+    } catch (_: Throwable) {
+      // Safe fallback in JVM unit tests where android.system.Os may be stubbed.
+    }
+    copyFileFast(source, destination)
+  }
+
+  private fun copyFileFast(source: File, destination: File) {
+    FileInputStream(source).use { input ->
+      FileOutputStream(destination).use { output ->
+        val inChannel = input.channel
+        val outChannel = output.channel
+        var position = 0L
+        val size = inChannel.size()
+        while (position < size) {
+          val transferred = inChannel.transferTo(position, size - position, outChannel)
+          if (transferred <= 0L) {
+            break
+          }
+          position += transferred
+        }
+        if (position < size) {
+          val buffer = ByteArray(COPY_BUFFER_BYTES)
+          inChannel.position(position)
+          while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            output.write(buffer, 0, read)
+          }
+        }
+      }
+    }
+  }
+
+  private fun sha256Hex(value: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+    val chars = CharArray(digest.size * 2)
+    for (i in digest.indices) {
+      val v = digest[i].toInt() and 0xFF
+      chars[i * 2] = HEX_CHARS[v ushr 4]
+      chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+    }
+    return String(chars)
+  }
+
   fun applyPathToWallpaper(path: String, target: Int): Boolean {
     return runCatching {
       val flag = targetToFlag(target)
       wallpaperMutationLock.withLock {
-        FileInputStream(path).use { input ->
+        BufferedInputStream(FileInputStream(path), STREAM_BUFFER_BYTES).use { input ->
           wallpaperManager.setStream(input, null, true, flag)
         }
       }
@@ -375,11 +761,31 @@ internal class WallpaperRotationEngine(
 
   companion object {
     private const val TAG = "WallpaperRotation"
-    private const val CACHE_DIR_NAME = "wallpaper_rotation"
+    internal const val CACHE_DIR_NAME = "wallpaper_rotation"
+    private const val BLOB_CACHE_DIR_NAME = "aw_rotation_blobs"
+    private const val MAX_BLOB_CACHE_ENTRIES = 64
+    private const val STREAM_BUFFER_BYTES = 64 * 1024
+    private const val COPY_BUFFER_BYTES = 128 * 1024
     private const val MIN_INTERVAL_MINUTES = 15
     private const val JPEG_QUALITY = 95
     private const val TARGET_HOME = 0
     private const val TARGET_LOCK = 1
     private const val TARGET_BOTH = 2
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    private val blobEvictionLock = Any()
+    private val decodePermits = Semaphore(2)
+    private val cacheExecutor: ExecutorService = run {
+      val threads = minOf(4, maxOf(2, Runtime.getRuntime().availableProcessors()))
+      ThreadPoolExecutor(
+        threads,
+        threads,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        ThreadFactory { runnable ->
+          Thread(runnable, "async_wallpaper_cache").apply { isDaemon = true }
+        },
+      ).apply { allowCoreThreadTimeOut(true) }
+    }
   }
 }

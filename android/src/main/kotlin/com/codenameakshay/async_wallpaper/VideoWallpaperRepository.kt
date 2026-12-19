@@ -1,5 +1,7 @@
 package com.codenameakshay.async_wallpaper
 
+import android.os.Build
+import android.os.FileUtils
 import android.system.ErrnoException
 import android.system.Os
 import java.io.ByteArrayInputStream
@@ -8,7 +10,9 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -36,6 +40,10 @@ interface VideoFileSystem {
 
   fun copyAndSync(source: InputStream, destination: File)
 
+  fun copyFileAndSync(source: File, destination: File) {
+    source.inputStream().use { input -> copyAndSync(input, destination) }
+  }
+
   fun replaceAtomically(source: File, destination: File)
 
   fun delete(file: File): Boolean
@@ -43,15 +51,42 @@ interface VideoFileSystem {
 
 /** Default Android filesystem implementation for [VideoWallpaperRepository]. */
 object DefaultVideoFileSystem : VideoFileSystem {
+  private const val COPY_BUFFER_SIZE = 256 * 1024
+
   override fun createTempFile(directory: File, prefix: String, suffix: String): File {
     return File.createTempFile(prefix, suffix, directory)
   }
 
   override fun copyAndSync(source: InputStream, destination: File) {
     FileOutputStream(destination).use { output ->
-      source.copyTo(output)
+      source.copyTo(output, bufferSize = COPY_BUFFER_SIZE)
       output.flush()
-      output.channel.force(true)
+      output.channel.force(false)
+    }
+  }
+
+  override fun copyFileAndSync(source: File, destination: File) {
+    FileInputStream(source).use { input ->
+      FileOutputStream(destination).use { output ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          FileUtils.copy(input.fd, output.fd)
+        } else {
+          val inChannel = input.channel
+          val outChannel = output.channel
+          val size = inChannel.size()
+          var position = 0L
+          while (position < size) {
+            val transferred = inChannel.transferTo(position, size - position, outChannel)
+            if (transferred <= 0L) {
+              inChannel.position(position)
+              input.copyTo(output, bufferSize = COPY_BUFFER_SIZE)
+              break
+            }
+            position += transferred
+          }
+        }
+        output.channel.force(false)
+      }
     }
   }
 
@@ -81,7 +116,7 @@ object DefaultVideoFileSystem : VideoFileSystem {
  */
 class VideoWallpaperRepository(
   private val storageDirectory: File,
-  private val validator: VideoFileValidator = VideoMetadataValidator(),
+  private val validator: VideoFileValidator = DEFAULT_VALIDATOR,
   private val fileSystem: VideoFileSystem = DefaultVideoFileSystem,
 ) {
   /** Last pending candidate successfully prepared by this repository instance. */
@@ -107,8 +142,14 @@ class VideoWallpaperRepository(
       return@withLock PreparedVideo(destination, validator.validate(destination))
     }
 
-    FileInputStream(source).use { input ->
-      prepareLocked(input, destination)
+    val directoryKey = canonicalStorageDirectoryKey()
+    matchCachedFingerprintLocked(source, destination, activeFingerprintsByDirectory[directoryKey])?.let { metadata ->
+      return@withLock PreparedVideo(destination, metadata)
+    }
+
+    val preCopySnapshot = snapshotSourceFile(source)
+    prepareFileLocked(source, destination) { metadata ->
+      recordFingerprintLocked(activeFingerprintsByDirectory, directoryKey, preCopySnapshot, destination, metadata)
     }
   }
 
@@ -119,7 +160,36 @@ class VideoWallpaperRepository(
   @Throws(IOException::class, VideoMetadataValidationException::class)
   fun prepare(source: InputStream): PreparedVideo = mutationLock.withLock {
     beginMutationLocked()
-    prepareLocked(source, activeFile)
+    val directoryKey = canonicalStorageDirectoryKey()
+    prepareLocked(source, activeFile) {
+      activeFingerprintsByDirectory.remove(directoryKey)
+    }
+  }
+
+  /** Writes a validated file candidate without changing the active wallpaper. */
+  @Throws(IOException::class, VideoMetadataValidationException::class)
+  fun preparePending(source: File): PreparedVideo = mutationLock.withLock {
+    beginMutationLocked()
+    val directoryKey = canonicalStorageDirectoryKey()
+    val destination = pendingFile
+    val token = Any()
+
+    if (source.isSameFileAs(destination)) {
+      val metadata = validator.validate(destination)
+      publishPendingCandidateLocked(directoryKey, token, destination, metadata)
+      return@withLock PreparedVideo(destination, metadata)
+    }
+
+    matchCachedFingerprintLocked(source, destination, pendingFingerprintsByDirectory[directoryKey])?.let { metadata ->
+      publishPendingCandidateLocked(directoryKey, token, destination, metadata)
+      return@withLock PreparedVideo(destination, metadata)
+    }
+
+    val preCopySnapshot = snapshotSourceFile(source)
+    prepareFileLocked(source, destination) { metadata ->
+      publishPendingCandidateLocked(directoryKey, token, destination, metadata)
+      recordFingerprintLocked(pendingFingerprintsByDirectory, directoryKey, preCopySnapshot, destination, metadata)
+    }
   }
 
   /** Writes a validated candidate without changing the active wallpaper. */
@@ -130,9 +200,10 @@ class VideoWallpaperRepository(
     // untouched; after the rename, publishing the token is an in-memory operation only.
     val directoryKey = canonicalStorageDirectoryKey()
     val token = Any()
-    prepareLocked(source, pendingFile) {
-      pendingCandidateTokensByDirectory[directoryKey] = token
-      preparedPendingToken = token
+    val destination = pendingFile
+    prepareLocked(source, destination) { metadata ->
+      pendingFingerprintsByDirectory.remove(directoryKey)
+      publishPendingCandidateLocked(directoryKey, token, destination, metadata)
     }
   }
 
@@ -156,20 +227,56 @@ class VideoWallpaperRepository(
         throw IOException("The pending video candidate was replaced by another repository mutation.")
       }
 
-      val promoted = replacementLock.withLock { promotePendingLocked(scaleMode) }
+      val promoted = replacementLock.withLock { promotePendingLocked(scaleMode, directoryKey, token) }
       pendingCandidateTokensByDirectory.remove(directoryKey)
+      pendingSnapshotsByDirectory.remove(directoryKey)
+      val promotedFingerprint = pendingFingerprintsByDirectory.remove(directoryKey)
+      if (promotedFingerprint != null &&
+        activeFile.isFile &&
+        activeFile.length() == promotedFingerprint.targetLength &&
+        activeFile.lastModified() == promotedFingerprint.targetLastModified
+      ) {
+        activeFingerprintsByDirectory[directoryKey] = promotedFingerprint
+      } else {
+        activeFingerprintsByDirectory.remove(directoryKey)
+      }
       return promoted
     } finally {
       mutationLock.unlock()
     }
   }
 
-  private fun promotePendingLocked(scaleMode: VideoWallpaperScaleMode): PreparedVideo {
+  private fun promotePendingLocked(
+    scaleMode: VideoWallpaperScaleMode,
+    directoryKey: String,
+    token: Any?,
+  ): PreparedVideo {
     ensureStorageDirectory()
     recoverPromotionLocked()
     cleanupTemporaryFilesLocked()
     val pending = pendingFile
-    val metadata = validator.validate(pending)
+    val recorded = if (token != null) pendingSnapshotsByDirectory[directoryKey] else null
+    val metadata = if (
+      recorded != null &&
+      recorded.token === token &&
+      recorded.validator === validator &&
+      pending.isFile &&
+      pending.length() == recorded.pendingLength &&
+      pending.lastModified() == recorded.pendingLastModified
+    ) {
+      recorded.metadata
+    } else {
+      validator.validate(pending)
+    }
+
+    val scaleModeUnchanged = !promotionJournalFile.exists() &&
+      activeScaleModeFile.isFile &&
+      VideoScaleModePersistence.readExact(activeScaleModeFile) == scaleMode
+    if (scaleModeUnchanged) {
+      fileSystem.replaceAtomically(pending, activeFile)
+      return PreparedVideo(activeFile, metadata)
+    }
+
     var scaleModeCandidate: File? = null
     try {
       writePromotionJournalLocked()
@@ -229,19 +336,150 @@ class VideoWallpaperRepository(
   private fun prepareLocked(
     source: InputStream,
     destination: File,
-    onReplaced: (() -> Unit)? = null,
+    onReplaced: ((VideoMetadata) -> Unit)? = null,
   ): PreparedVideo {
     var temporaryFile: File? = null
     try {
       temporaryFile = fileSystem.createTempFile(storageDirectory, tempFilePrefix(), TEMP_FILE_SUFFIX)
-      fileSystem.copyAndSync(source, temporaryFile)
-      val metadata = validator.validate(temporaryFile)
+      val metadata = if (fileSystem === DefaultVideoFileSystem && validator === DEFAULT_VALIDATOR) {
+        val streamSha256 = copyStreamAndDigest(source, temporaryFile)
+        val cached = synchronized(validatedStreamCacheLock) {
+          validatedStreamMetadataCache[streamSha256]
+        }
+        cached ?: validator.validate(temporaryFile).also { validated ->
+          synchronized(validatedStreamCacheLock) {
+            validatedStreamMetadataCache[streamSha256] = validated
+          }
+        }
+      } else {
+        fileSystem.copyAndSync(source, temporaryFile)
+        validator.validate(temporaryFile)
+      }
       replacementLock.withLock { fileSystem.replaceAtomically(temporaryFile, destination) }
-      onReplaced?.invoke()
+      onReplaced?.invoke(metadata)
       return PreparedVideo(destination, metadata)
     } finally {
       temporaryFile?.let(fileSystem::delete)
     }
+  }
+
+  private fun prepareFileLocked(
+    source: File,
+    destination: File,
+    onReplaced: ((VideoMetadata) -> Unit)? = null,
+  ): PreparedVideo {
+    var temporaryFile: File? = null
+    try {
+      temporaryFile = fileSystem.createTempFile(storageDirectory, tempFilePrefix(), TEMP_FILE_SUFFIX)
+      fileSystem.copyFileAndSync(source, temporaryFile)
+      val metadata = validator.validate(temporaryFile)
+      replacementLock.withLock { fileSystem.replaceAtomically(temporaryFile, destination) }
+      onReplaced?.invoke(metadata)
+      return PreparedVideo(destination, metadata)
+    } finally {
+      temporaryFile?.let(fileSystem::delete)
+    }
+  }
+
+  private fun publishPendingCandidateLocked(
+    directoryKey: String,
+    token: Any,
+    destination: File,
+    metadata: VideoMetadata,
+  ) {
+    pendingCandidateTokensByDirectory[directoryKey] = token
+    preparedPendingToken = token
+    pendingSnapshotsByDirectory[directoryKey] = PendingValidationSnapshot(
+      token = token,
+      pendingLength = destination.length(),
+      pendingLastModified = destination.lastModified(),
+      metadata = metadata,
+      validator = validator,
+    )
+  }
+
+  private fun matchCachedFingerprintLocked(
+    source: File,
+    destination: File,
+    cached: VideoFingerprint?,
+  ): VideoMetadata? {
+    if (cached == null || cached.validator !== validator) {
+      return null
+    }
+    // O(1) Os.stat fast path: when device, inode, size, and nanosecond mtime all match on both
+    // source and destination, skip canonicalPath resolution and the 128 KiB disk hash read.
+    if (cached.sourceStat != null && cached.targetStat != null && source.path == cached.sourceRawPath) {
+      val currentSourceStat = statFilePrecise(source.path)
+      if (currentSourceStat == cached.sourceStat) {
+        val currentTargetStat = statFilePrecise(destination.path)
+        if (currentTargetStat == cached.targetStat) {
+          return cached.metadata
+        }
+      }
+    }
+    if (!source.isFile || !destination.isFile) {
+      return null
+    }
+    val sourceLength = source.length()
+    if (sourceLength <= 0L || sourceLength != cached.sourceLength) {
+      return null
+    }
+    if (source.lastModified() != cached.sourceLastModified) {
+      return null
+    }
+    val sourceCanonicalPath = runCatching { source.canonicalPath }.getOrElse { source.absolutePath }
+    if (sourceCanonicalPath != cached.sourceCanonicalPath) {
+      return null
+    }
+    if (destination.length() != cached.targetLength || destination.lastModified() != cached.targetLastModified) {
+      return null
+    }
+    val sampledHash = computeSampledSha256(source) ?: return null
+    return if (sampledHash == cached.sampledHashHex) cached.metadata else null
+  }
+
+  private fun snapshotSourceFile(source: File): SourceFileSnapshot? {
+    if (!source.isFile) return null
+    val length = source.length()
+    if (length <= 0L) return null
+    val canonicalPath = runCatching { source.canonicalPath }.getOrElse { source.absolutePath }
+    val lastModified = source.lastModified()
+    val sampledHash = computeSampledSha256(source) ?: return null
+    val stat = statFilePrecise(source.path)
+    return SourceFileSnapshot(
+      rawPath = source.path,
+      canonicalPath = canonicalPath,
+      length = length,
+      lastModified = lastModified,
+      sampledHashHex = sampledHash,
+      stat = stat,
+    )
+  }
+
+  private fun recordFingerprintLocked(
+    fingerprints: MutableMap<String, VideoFingerprint>,
+    directoryKey: String,
+    sourceSnapshot: SourceFileSnapshot?,
+    destination: File,
+    metadata: VideoMetadata,
+  ) {
+    if (sourceSnapshot == null || !destination.isFile) {
+      fingerprints.remove(directoryKey)
+      return
+    }
+    fingerprints[directoryKey] = VideoFingerprint(
+      sourceRawPath = sourceSnapshot.rawPath,
+      sourceCanonicalPath = sourceSnapshot.canonicalPath,
+      sourceLength = sourceSnapshot.length,
+      sourceLastModified = sourceSnapshot.lastModified,
+      sampledHashHex = sourceSnapshot.sampledHashHex,
+      sourceStat = sourceSnapshot.stat,
+      targetLength = destination.length(),
+      targetLastModified = destination.lastModified(),
+      targetStat = statFilePrecise(destination.path),
+      metadata = metadata,
+      validator = validator,
+    )
   }
 
   private fun stageScaleModeLocked(scaleMode: VideoWallpaperScaleMode): File {
@@ -353,6 +591,45 @@ class VideoWallpaperRepository(
     return sourcePath == destinationPath
   }
 
+  private data class PreciseFileStat(
+    val dev: Long,
+    val ino: Long,
+    val size: Long,
+    val mtimeSec: Long,
+    val mtimeNsec: Long,
+  )
+
+  private data class SourceFileSnapshot(
+    val rawPath: String,
+    val canonicalPath: String,
+    val length: Long,
+    val lastModified: Long,
+    val sampledHashHex: String,
+    val stat: PreciseFileStat?,
+  )
+
+  private data class VideoFingerprint(
+    val sourceRawPath: String,
+    val sourceCanonicalPath: String,
+    val sourceLength: Long,
+    val sourceLastModified: Long,
+    val sampledHashHex: String,
+    val sourceStat: PreciseFileStat?,
+    val targetLength: Long,
+    val targetLastModified: Long,
+    val targetStat: PreciseFileStat?,
+    val metadata: VideoMetadata,
+    val validator: VideoFileValidator,
+  )
+
+  private data class PendingValidationSnapshot(
+    val token: Any,
+    val pendingLength: Long,
+    val pendingLastModified: Long,
+    val metadata: VideoMetadata,
+    val validator: VideoFileValidator,
+  )
+
   companion object {
     const val ACTIVE_VIDEO_FILE_NAME = "file.mp4"
     const val PENDING_VIDEO_FILE_NAME = "pending.mp4"
@@ -361,6 +638,9 @@ class VideoWallpaperRepository(
     private const val PROMOTION_JOURNAL_FILE_NAME = "file.mp4.promotion-journal"
     private const val SCALE_MODE_ABSENT = "ABSENT"
     private const val TEMP_FILE_SUFFIX = ".tmp"
+    private const val FINGERPRINT_SAMPLE_BYTES = 64 * 1024
+
+    private val DEFAULT_VALIDATOR: VideoFileValidator = VideoMetadataValidator()
 
     // Process-wide locks, shared by separate repository instances. Mutations hold mutationLock
     // for their whole duration, including slow copies, so their temporary files and journal steps
@@ -370,6 +650,94 @@ class VideoWallpaperRepository(
     private val replacementLock = ReentrantLock()
     // Accessed only while mutationLock is held. Tokens are identity markers, not persisted IDs.
     private val pendingCandidateTokensByDirectory = mutableMapOf<String, Any>()
+    private val pendingSnapshotsByDirectory = mutableMapOf<String, PendingValidationSnapshot>()
+    private val activeFingerprintsByDirectory = mutableMapOf<String, VideoFingerprint>()
+    private val pendingFingerprintsByDirectory = mutableMapOf<String, VideoFingerprint>()
+    private val validatedStreamCacheLock = Any()
+    private val validatedStreamMetadataCache = object : LinkedHashMap<String, VideoMetadata>(32, 0.75f, true) {
+      override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, VideoMetadata>?): Boolean = size > 32
+    }
+
+    private fun statFilePrecise(path: String): PreciseFileStat? {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return null
+      return try {
+        val st = Os.stat(path)
+        val mt = st.st_mtim
+        if (st.st_size <= 0L || mt.tv_nsec == 0L) null else PreciseFileStat(
+          dev = st.st_dev,
+          ino = st.st_ino,
+          size = st.st_size,
+          mtimeSec = mt.tv_sec,
+          mtimeNsec = mt.tv_nsec,
+        )
+      } catch (_: Throwable) {
+        null
+      }
+    }
+
+    private fun copyStreamAndDigest(source: InputStream, destination: File): String {
+      val digest = MessageDigest.getInstance("SHA-256")
+      val buffer = ByteArray(256 * 1024)
+      FileOutputStream(destination).use { output ->
+        while (true) {
+          val read = source.read(buffer)
+          if (read < 0) break
+          if (read > 0) {
+            output.write(buffer, 0, read)
+            digest.update(buffer, 0, read)
+          }
+        }
+        output.flush()
+        output.channel.force(false)
+      }
+      return bytesToHex(digest.digest())
+    }
+
+    private fun computeSampledSha256(file: File): String? {
+      return runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        RandomAccessFile(file, "r").use { raf ->
+          val length = raf.length()
+          for (shift in 56 downTo 0 step 8) {
+            digest.update(((length ushr shift) and 0xFFL).toByte())
+          }
+          val buffer = ByteArray(FINGERPRINT_SAMPLE_BYTES)
+          if (length <= FINGERPRINT_SAMPLE_BYTES * 2L) {
+            updateDigest(raf, digest, buffer, length)
+          } else {
+            updateDigest(raf, digest, buffer, FINGERPRINT_SAMPLE_BYTES.toLong())
+            raf.seek(length - FINGERPRINT_SAMPLE_BYTES)
+            updateDigest(raf, digest, buffer, FINGERPRINT_SAMPLE_BYTES.toLong())
+          }
+        }
+        bytesToHex(digest.digest())
+      }.getOrNull()
+    }
+
+    private fun updateDigest(raf: RandomAccessFile, digest: MessageDigest, buffer: ByteArray, byteCount: Long) {
+      var remaining = byteCount
+      while (remaining > 0L) {
+        val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+        val read = raf.read(buffer, 0, toRead)
+        if (read <= 0) break
+        digest.update(buffer, 0, read)
+        remaining -= read.toLong()
+      }
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String {
+      val chars = CharArray(bytes.size * 2)
+      for (index in bytes.indices) {
+        val value = bytes[index].toInt() and 0xFF
+        chars[index * 2] = HEX_DIGITS[value ushr 4]
+        chars[index * 2 + 1] = HEX_DIGITS[value and 0x0F]
+      }
+      return String(chars)
+    }
+
+    private val HEX_DIGITS = charArrayOf(
+      '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    )
   }
 }
 
@@ -381,5 +749,15 @@ internal object VideoScaleModePersistence {
       VideoWallpaperScaleMode.FIT_CENTER.name -> VideoWallpaperScaleMode.FIT_CENTER
       else -> VideoWallpaperScaleMode.CENTER_CROP
     }
+  }
+
+  fun readExact(file: File): VideoWallpaperScaleMode? {
+    return runCatching {
+      when (file.readText(StandardCharsets.UTF_8).trim()) {
+        VideoWallpaperScaleMode.FIT_CENTER.name -> VideoWallpaperScaleMode.FIT_CENTER
+        VideoWallpaperScaleMode.CENTER_CROP.name -> VideoWallpaperScaleMode.CENTER_CROP
+        else -> null
+      }
+    }.getOrNull()
   }
 }

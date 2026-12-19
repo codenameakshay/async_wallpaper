@@ -57,6 +57,11 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
   private var context: EGLContext = EGL14.EGL_NO_CONTEXT
   private var windowSurface: EGLSurface = EGL14.EGL_NO_SURFACE
   private var program = 0
+  private var vboId = 0
+  private var uTextureLoc = -1
+  private var uTexMatrixLoc = -1
+  private var aPositionLoc = -1
+  private var aTexCoordLoc = -1
   private var textureId = 0
   private var surfaceTexture: SurfaceTexture? = null
   private var decoderSurface: Surface? = null
@@ -65,17 +70,39 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
   private var videoHeight = 0
   private var surfaceWidth = 0
   private var surfaceHeight = 0
+  private var cachedViewport: RectSpec? = null
   private var hasFrame = false
+  @Volatile
   private var released = false
 
   /** The surface MediaPlayer decodes into. Valid until [release]. */
   lateinit var inputSurface: Surface
     private set
 
+  fun isUsable(): Boolean = !released && ::inputSurface.isInitialized && inputSurface.isValid
+
+  fun resetForNewVideo(width: Int, height: Int) {
+    handler.post {
+      if (released) {
+        return@post
+      }
+      if (width > 0 && height > 0) {
+        surfaceWidth = width
+        surfaceHeight = height
+      }
+      videoWidth = 0
+      videoHeight = 0
+      cachedViewport = null
+      hasFrame = false
+      drawFrame()
+    }
+  }
+
   fun setVideoSize(width: Int, height: Int) {
     handler.post {
       videoWidth = width
       videoHeight = height
+      cachedViewport = fitCenterViewport(videoWidth, videoHeight, surfaceWidth, surfaceHeight)
       drawFrame()
     }
   }
@@ -84,6 +111,7 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
     handler.post {
       surfaceWidth = width
       surfaceHeight = height
+      cachedViewport = fitCenterViewport(videoWidth, videoHeight, surfaceWidth, surfaceHeight)
       drawFrame()
     }
   }
@@ -137,14 +165,51 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
     if (program == 0) {
       return false
     }
+    uTextureLoc = GLES20.glGetUniformLocation(program, "uTexture")
+    uTexMatrixLoc = GLES20.glGetUniformLocation(program, "uTexMatrix")
+    aPositionLoc = GLES20.glGetAttribLocation(program, "aPosition")
+    aTexCoordLoc = GLES20.glGetAttribLocation(program, "aTexCoord")
+    if (aPositionLoc < 0 || aTexCoordLoc < 0) {
+      return false
+    }
+    val buffers = IntArray(1)
+    GLES20.glGenBuffers(1, buffers, 0)
+    vboId = buffers[0]
+    if (vboId != 0) {
+      GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboId)
+      QUAD_INTERLEAVED.position(0)
+      GLES20.glBufferData(
+        GLES20.GL_ARRAY_BUFFER,
+        QUAD_INTERLEAVED.capacity() * Float.SIZE_BYTES,
+        QUAD_INTERLEAVED,
+        GLES20.GL_STATIC_DRAW,
+      )
+    }
     val textures = IntArray(1)
     GLES20.glGenTextures(1, textures, 0)
     textureId = textures[0]
+    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
     GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
     GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
     GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
     GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
     GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+    GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+    GLES20.glClearColor(0f, 0f, 0f, 1f)
+    GLES20.glUseProgram(program)
+    if (uTextureLoc >= 0) {
+      GLES20.glUniform1i(uTextureLoc, 0)
+    }
+    if (vboId != 0) {
+      val strideBytes = VERTEX_STRIDE_FLOATS * Float.SIZE_BYTES
+      GLES20.glEnableVertexAttribArray(aPositionLoc)
+      GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, strideBytes, 0)
+      GLES20.glEnableVertexAttribArray(aTexCoordLoc)
+      GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, strideBytes, 2 * Float.SIZE_BYTES)
+    }
+    cachedViewport = fitCenterViewport(videoWidth, videoHeight, surfaceWidth, surfaceHeight)
+
     val texture = SurfaceTexture(textureId)
     surfaceTexture = texture
     texture.setOnFrameAvailableListener({ onFrameAvailable() }, handler)
@@ -198,28 +263,22 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
     if (released || windowSurface == EGL14.EGL_NO_SURFACE) {
       return
     }
-    GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
     GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
-    GLES20.glClearColor(0f, 0f, 0f, 1f)
     GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-    val viewport = if (hasFrame) fitCenterViewport(videoWidth, videoHeight, surfaceWidth, surfaceHeight) else null
+    val viewport = if (hasFrame) cachedViewport else null
     if (viewport != null) {
       // GL viewports start at the bottom-left corner.
       GLES20.glViewport(viewport.left, surfaceHeight - viewport.bottom, viewport.width, viewport.height)
-      GLES20.glUseProgram(program)
-      GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-      GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
-      GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uTexture"), 0)
-      GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uTexMatrix"), 1, false, textureMatrix, 0)
-      val position = GLES20.glGetAttribLocation(program, "aPosition")
-      val texCoord = GLES20.glGetAttribLocation(program, "aTexCoord")
-      GLES20.glEnableVertexAttribArray(position)
-      GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 0, QUAD_POSITIONS)
-      GLES20.glEnableVertexAttribArray(texCoord)
-      GLES20.glVertexAttribPointer(texCoord, 2, GLES20.GL_FLOAT, false, 0, QUAD_TEX_COORDS)
+      if (uTexMatrixLoc >= 0) {
+        GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, textureMatrix, 0)
+      }
+      if (vboId == 0) {
+        GLES20.glEnableVertexAttribArray(aPositionLoc)
+        GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 0, QUAD_POSITIONS)
+        GLES20.glEnableVertexAttribArray(aTexCoordLoc)
+        GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, QUAD_TEX_COORDS)
+      }
       GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-      GLES20.glDisableVertexAttribArray(position)
-      GLES20.glDisableVertexAttribArray(texCoord)
     }
     if (!EGL14.eglSwapBuffers(display, windowSurface)) {
       Log.w(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
@@ -279,6 +338,7 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
       if (windowSurface != EGL14.EGL_NO_SURFACE &&
         EGL14.eglMakeCurrent(display, windowSurface, windowSurface, context)
       ) {
+        if (vboId != 0) GLES20.glDeleteBuffers(1, intArrayOf(vboId), 0)
         if (program != 0) GLES20.glDeleteProgram(program)
         if (textureId != 0) GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
       }
@@ -351,6 +411,13 @@ void main() {
 }
 """
 
+    private const val VERTEX_STRIDE_FLOATS = 4
+    private val QUAD_INTERLEAVED: FloatBuffer = floatBuffer(
+      -1f, -1f, 0f, 0f,
+      1f, -1f, 1f, 0f,
+      -1f, 1f, 0f, 1f,
+      1f, 1f, 1f, 1f,
+    )
     private val QUAD_POSITIONS: FloatBuffer = floatBuffer(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
     private val QUAD_TEX_COORDS: FloatBuffer = floatBuffer(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)
 

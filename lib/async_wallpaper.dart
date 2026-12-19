@@ -1,12 +1,10 @@
-import 'dart:convert';
-
 import 'package:async_wallpaper/pigeon_impl_api.dart';
 import 'package:flutter/foundation.dart';
 
 import 'src/models.dart';
 import 'src/wallpaper_client.dart';
 
-export 'src/models.dart';
+export 'src/models.dart' hide internalWallpaperSourceBytesView;
 
 /// Public facade for Android wallpaper operations.
 class AsyncWallpaper {
@@ -26,22 +24,60 @@ class AsyncWallpaper {
   static const int _minRotationIntervalMinutes = 15;
   static const int _maxRotationIntervalMinutes = 0x7fffffff;
   static const int _maxRotationSources = 100;
-  static final RegExp _malformedPercentEscape = RegExp(r'%(?![0-9A-Fa-f]{2})');
-  // Characters that Android's java.net.URI rejects anywhere in the URL, and a
-  // second '#'. Whitespace, ASCII controls, and backslashes are rejected
-  // earlier. Brackets are checked in _hasInvalidRawAuthorityOrPath, because a
-  // query, a fragment, and an IPv6 host accept them.
-  static final RegExp _invalidUriCharacter = RegExp(
-    r'["<>^`{|}\u0080-\u009F\p{Z}]|#.*#',
-    unicode: true,
-    dotAll: true,
-  );
+
+  static const int _flagForbidden = 1;
+  static const int _flagHex = 2;
+  static const int _flagHost = 4;
+  static final Uint8List _asciiFlags = _buildAsciiFlags();
+
+  static Uint8List _buildAsciiFlags() {
+    final table = Uint8List(128);
+    // ASCII controls (0x00..0x1F), space (0x20), and DEL (0x7F).
+    for (var i = 0; i <= 0x20; i++) {
+      table[i] = _flagForbidden;
+    }
+    table[0x7f] = _flagForbidden;
+    // Characters that java.net.URI rejects anywhere in the URL plus '\'.
+    const forbidden = <int>[
+      0x22, // "
+      0x3c, // <
+      0x3e, // >
+      0x5c, // \
+      0x5e, // ^
+      0x60, // `
+      0x7b, // {
+      0x7c, // |
+      0x7d, // }
+    ];
+    for (final c in forbidden) {
+      table[c] = _flagForbidden;
+    }
+    for (var c = 0x30; c <= 0x39; c++) {
+      table[c] |= _flagHex | _flagHost;
+    }
+    for (var c = 0x41; c <= 0x46; c++) {
+      table[c] |= _flagHex;
+    }
+    for (var c = 0x61; c <= 0x66; c++) {
+      table[c] |= _flagHex;
+    }
+    for (var c = 0x41; c <= 0x5a; c++) {
+      table[c] |= _flagHost;
+    }
+    for (var c = 0x61; c <= 0x7a; c++) {
+      table[c] |= _flagHost;
+    }
+    table[0x2d] |= _flagHost; // '-'
+    table[0x2e] |= _flagHost; // '.'
+    return table;
+  }
 
   static final WallpaperApi _api = WallpaperApi();
   static final WallpaperClient _defaultClient = PigeonWallpaperClient(
     api: _api,
   );
   static WallpaperClient _client = _defaultClient;
+  static Future<MaterialYouSupport>? _cachedMaterialYouSupportFuture;
 
   static bool get _isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -79,31 +115,46 @@ class AsyncWallpaper {
   @visibleForTesting
   static void debugSetClient(WallpaperClient client) {
     _client = client;
+    _cachedMaterialYouSupportFuture = null;
   }
 
   /// Restores the default platform client after a test override.
   @visibleForTesting
   static void debugResetClient() {
     _client = _defaultClient;
+    _cachedMaterialYouSupportFuture = null;
   }
 
   /// Returns Material You availability on Android.
-  static Future<MaterialYouSupport> checkMaterialYouSupport() async {
+  static Future<MaterialYouSupport> checkMaterialYouSupport() {
     if (!_isAndroid) {
-      return const MaterialYouSupport(
-        isSupported: false,
-        androidVersion: 'Unsupported on this platform',
-        sdkInt: 0,
+      return Future<MaterialYouSupport>.value(
+        const MaterialYouSupport(
+          isSupported: false,
+          androidVersion: 'Unsupported on this platform',
+          sdkInt: 0,
+        ),
       );
     }
+    final cached = _cachedMaterialYouSupportFuture;
+    if (cached != null) {
+      return cached;
+    }
+    return _fetchMaterialYouSupport();
+  }
 
+  static Future<MaterialYouSupport> _fetchMaterialYouSupport() async {
     try {
       final data = await _api.checkMaterialYouSupport();
-      return MaterialYouSupport(
+      final result = MaterialYouSupport(
         isSupported: data.isSupported == true,
         androidVersion: data.androidVersion ?? 'Unknown',
         sdkInt: data.sdkInt ?? 0,
       );
+      _cachedMaterialYouSupportFuture = Future<MaterialYouSupport>.value(
+        result,
+      );
+      return result;
     } catch (_) {
       return const MaterialYouSupport(
         isSupported: false,
@@ -371,7 +422,9 @@ class AsyncWallpaper {
     if (!_isAndroid) {
       return _unsupportedResult;
     }
-    if (request.sources.isEmpty) {
+    final sources = request.sources;
+    final count = sources.length;
+    if (count == 0) {
       return const WallpaperResult.failure(
         WallpaperError(
           code: WallpaperErrorCode.invalidInput,
@@ -379,7 +432,7 @@ class AsyncWallpaper {
         ),
       );
     }
-    if (request.sources.length > _maxRotationSources) {
+    if (count > _maxRotationSources) {
       return const WallpaperResult.failure(
         WallpaperError(
           code: WallpaperErrorCode.invalidInput,
@@ -388,22 +441,32 @@ class AsyncWallpaper {
         ),
       );
     }
-    final hasInvalidSource = request.sources.any(
-      (source) => source.source.trim().isEmpty,
-    );
-    if (hasInvalidSource) {
-      return const WallpaperResult.failure(
-        WallpaperError(
-          code: WallpaperErrorCode.invalidInput,
-          message: 'Rotation source entries cannot be empty.',
-        ),
-      );
+
+    var hasInvalidUrl = false;
+    final sourceDataList = List<RotationSourceData?>.filled(count, null);
+    for (var i = 0; i < count; i++) {
+      final entry = sources[i];
+      final raw = entry.source;
+      if (_isBlank(raw)) {
+        return const WallpaperResult.failure(
+          WallpaperError(
+            code: WallpaperErrorCode.invalidInput,
+            message: 'Rotation source entries cannot be empty.',
+          ),
+        );
+      }
+      if (!hasInvalidUrl &&
+          entry.sourceType == WallpaperSourceType.url &&
+          !_isHttpsUrl(raw)) {
+        hasInvalidUrl = true;
+      }
+      if (!hasInvalidUrl) {
+        sourceDataList[i] = RotationSourceData(
+          source: raw,
+          sourceType: rotationSourceTypeToData(entry.sourceType),
+        );
+      }
     }
-    final hasInvalidUrl = request.sources.any(
-      (source) =>
-          source.sourceType == WallpaperSourceType.url &&
-          !_isHttpsUrl(source.source),
-    );
     if (hasInvalidUrl) {
       return const WallpaperResult.failure(
         WallpaperError(
@@ -444,14 +507,7 @@ class AsyncWallpaper {
     }
 
     final config = WallpaperRotationConfigData(
-      sources: request.sources
-          .map(
-            (source) => RotationSourceData(
-              source: source.source,
-              sourceType: rotationSourceTypeToData(source.sourceType),
-            ),
-          )
-          .toList(),
+      sources: sourceDataList,
       target: wallpaperTargetToData(request.target),
       intervalMinutes: request.intervalMinutes,
       enableIntervalTrigger: request.triggers.contains(
@@ -546,24 +602,76 @@ class AsyncWallpaper {
     if (!_isAndroid) {
       return _unsupportedResult;
     }
-    final invalid = _validateDailySchedule(request);
-    if (invalid != null) {
-      return WallpaperResult.failure(
-        WallpaperError(code: WallpaperErrorCode.invalidInput, message: invalid),
+    final entries = request.entries;
+    final count = entries.length;
+    if (count < 2 || count > _maxRotationSources) {
+      return const WallpaperResult.failure(
+        WallpaperError(
+          code: WallpaperErrorCode.invalidInput,
+          message: 'A daily schedule needs 2 to $_maxRotationSources entries.',
+        ),
       );
     }
+
+    // Single pass: validate minute range, O(1) duplicate minute bitset (1440 bits),
+    // blank source, and HTTPS URL while building the Pigeon entry list.
+    final seenMinutes = Uint8List(180); // 180 * 8 = 1440 minutes
+    final entryDataList = List<DailyScheduleEntryData?>.filled(count, null);
+    // Preserves error precedence: 2=duplicate, 3=blank, 4=invalidUrl (range returns immediately).
+    var errorPriority = 0;
+    for (var i = 0; i < count; i++) {
+      final entry = entries[i];
+      final minute = entry.minuteOfDay;
+      if (minute < 0 || minute > 1439) {
+        return const WallpaperResult.failure(
+          WallpaperError(
+            code: WallpaperErrorCode.invalidInput,
+            message: 'Daily schedule minutes must be between 0 and 1439.',
+          ),
+        );
+      }
+      final byteIndex = minute >> 3;
+      final bitMask = 1 << (minute & 7);
+      if ((seenMinutes[byteIndex] & bitMask) != 0) {
+        if (errorPriority == 0 || errorPriority > 2) {
+          errorPriority = 2;
+        }
+      } else {
+        seenMinutes[byteIndex] |= bitMask;
+      }
+      final raw = entry.source.source;
+      if (errorPriority == 0 || errorPriority > 3) {
+        if (_isBlank(raw)) {
+          errorPriority = 3;
+        } else if (errorPriority == 0 &&
+            entry.source.sourceType == WallpaperSourceType.url &&
+            !_isHttpsUrl(raw)) {
+          errorPriority = 4;
+        }
+      }
+      if (errorPriority == 0) {
+        entryDataList[i] = DailyScheduleEntryData(
+          minuteOfDay: minute,
+          source: RotationSourceData(
+            source: raw,
+            sourceType: rotationSourceTypeToData(entry.source.sourceType),
+          ),
+        );
+      }
+    }
+    if (errorPriority != 0) {
+      final message = switch (errorPriority) {
+        2 => 'Each daily schedule entry needs a different minute.',
+        3 => 'Daily schedule sources cannot be empty.',
+        _ => 'Daily schedule URL sources must be valid HTTPS URLs.',
+      };
+      return WallpaperResult.failure(
+        WallpaperError(code: WallpaperErrorCode.invalidInput, message: message),
+      );
+    }
+
     final data = DailyScheduleRequestData(
-      entries: request.entries
-          .map(
-            (entry) => DailyScheduleEntryData(
-              minuteOfDay: entry.minuteOfDay,
-              source: RotationSourceData(
-                source: entry.source.source,
-                sourceType: rotationSourceTypeToData(entry.source.sourceType),
-              ),
-            ),
-          )
-          .toList(),
+      entries: entryDataList,
       target: wallpaperTargetToData(request.target),
     );
     return _runLegacyBooleanOperation(
@@ -658,30 +766,6 @@ class AsyncWallpaper {
         lastError: 'Failed to get the daily schedule status.',
       );
     }
-  }
-
-  static String? _validateDailySchedule(DailyScheduleRequest request) {
-    final entries = request.entries;
-    if (entries.length < 2 || entries.length > _maxRotationSources) {
-      return 'A daily schedule needs 2 to $_maxRotationSources entries.';
-    }
-    if (entries.any((e) => e.minuteOfDay < 0 || e.minuteOfDay > 1439)) {
-      return 'Daily schedule minutes must be between 0 and 1439.';
-    }
-    if (entries.map((e) => e.minuteOfDay).toSet().length != entries.length) {
-      return 'Each daily schedule entry needs a different minute.';
-    }
-    if (entries.any((e) => e.source.source.trim().isEmpty)) {
-      return 'Daily schedule sources cannot be empty.';
-    }
-    if (entries.any(
-      (e) =>
-          e.source.sourceType == WallpaperSourceType.url &&
-          !_isHttpsUrl(e.source.source),
-    )) {
-      return 'Daily schedule URL sources must be valid HTTPS URLs.';
-    }
-    return null;
   }
 
   static Future<WallpaperOperationResult> _runOperation({
@@ -805,10 +889,11 @@ class AsyncWallpaper {
   static String? _validateOpenGlWallpaperRequest(
     OpenGlLiveWallpaperRequest request,
   ) {
-    if (request.fragmentShader.trim().isEmpty) {
+    final shader = request.fragmentShader;
+    if (_isBlank(shader)) {
       return 'Fragment shader cannot be empty.';
     }
-    if (utf8.encode(request.fragmentShader).length > _maxFragmentShaderBytes) {
+    if (_exceedsUtf8Bytes(shader, _maxFragmentShaderBytes)) {
       return 'Fragment shader must not exceed $_maxFragmentShaderBytes UTF-8 bytes.';
     }
     if (request.frameRate < 1 || request.frameRate > 60) {
@@ -833,6 +918,71 @@ class AsyncWallpaper {
       }
     }
     return null;
+  }
+
+  static bool _exceedsUtf8Bytes(String value, int maxBytes) {
+    final len = value.length;
+    if (len > maxBytes) {
+      return true;
+    }
+    if (len * 3 <= maxBytes) {
+      return false;
+    }
+    final maxExtra = maxBytes - len;
+    var extra = 0;
+    var i = 0;
+    final fastLimit = len - 3;
+    while (i < fastLimit) {
+      if ((value.codeUnitAt(i) |
+              value.codeUnitAt(i + 1) |
+              value.codeUnitAt(i + 2) |
+              value.codeUnitAt(i + 3)) <=
+          0x7f) {
+        i += 4;
+        continue;
+      }
+      final unit = value.codeUnitAt(i);
+      if (unit <= 0x7f) {
+        i += 1;
+        continue;
+      }
+      if (unit <= 0x7ff) {
+        extra += 1;
+      } else if (unit >= 0xd800 &&
+          unit <= 0xdbff &&
+          (value.codeUnitAt(i + 1) & 0xfc00) == 0xdc00) {
+        // Surrogate pair: 2 UTF-16 code units -> 4 UTF-8 bytes (+2 over len).
+        extra += 2;
+        i += 1;
+      } else {
+        extra += 2;
+      }
+      if (extra > maxExtra) {
+        return true;
+      }
+      i += 1;
+    }
+    while (i < len) {
+      final unit = value.codeUnitAt(i);
+      if (unit > 0x7f) {
+        if (unit <= 0x7ff) {
+          extra += 1;
+        } else if (unit >= 0xd800 &&
+            unit <= 0xdbff &&
+            i + 1 < len &&
+            (value.codeUnitAt(i + 1) & 0xfc00) == 0xdc00) {
+          extra += 2;
+          i += 1;
+        } else {
+          extra += 2;
+        }
+        if (extra > maxExtra) {
+          return true;
+        }
+      }
+      i += 1;
+    }
+    return false;
   }
 
   /// Mirrors Android's `video-scale-unsupported` result without a platform call.
@@ -871,8 +1021,10 @@ class AsyncWallpaper {
     final contentUri = source.contentUri;
     final byteLength = source.byteLength;
     final valueCount =
-        [url, filePath, contentUri].nonNulls.length +
-        (byteLength == null ? 0 : 1);
+        (url != null ? 1 : 0) +
+        (filePath != null ? 1 : 0) +
+        (contentUri != null ? 1 : 0) +
+        (byteLength != null ? 1 : 0);
     if (valueCount != 1) {
       return '$label source must contain exactly one value.';
     }
@@ -881,9 +1033,7 @@ class AsyncWallpaper {
       return _isHttpsUrl(url) ? null : '$label URL must be a valid HTTPS URL.';
     }
     if (filePath != null) {
-      return filePath.trim().isNotEmpty
-          ? null
-          : '$label file path cannot be empty.';
+      return !_isBlank(filePath) ? null : '$label file path cannot be empty.';
     }
     if (contentUri != null) {
       return _isContentUri(contentUri)
@@ -899,16 +1049,257 @@ class AsyncWallpaper {
     return null;
   }
 
-  static bool _isHttpsUrl(String value) {
-    final trimmed = value.trim();
-    if (trimmed.isEmpty ||
-        trimmed != value ||
-        value.codeUnits.any((unit) => unit <= 0x20 || unit == 0x7f) ||
-        value.contains('\\') ||
-        _malformedPercentEscape.hasMatch(value) ||
-        _invalidUriCharacter.hasMatch(value)) {
+  static bool _isDartWhitespace(int c) {
+    if (c <= 0x20) {
+      return c == 0x20 || (c >= 0x09 && c <= 0x0d);
+    }
+    if (c < 0x85) {
       return false;
     }
+    return c == 0x85 ||
+        c == 0xa0 ||
+        c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200a) ||
+        c == 0x2028 ||
+        c == 0x2029 ||
+        c == 0x202f ||
+        c == 0x205f ||
+        c == 0x3000 ||
+        c == 0xfeff;
+  }
+
+  static bool _isBlank(String value) {
+    final len = value.length;
+    for (var i = 0; i < len; i++) {
+      if (!_isDartWhitespace(value.codeUnitAt(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Matches Unicode C1 controls (\u0080-\u009F) and all Unicode General
+  // Category Z separators (\p{Z}).
+  static bool _isInvalidNonAsciiCodeUnit(int c) {
+    if (c <= 0x9f) {
+      return true;
+    }
+    if (c == 0xa0 || c == 0x1680 || c == 0x3000) {
+      return true;
+    }
+    if (c >= 0x2000 && c <= 0x205f) {
+      return c <= 0x200a ||
+          c == 0x2028 ||
+          c == 0x2029 ||
+          c == 0x202f ||
+          c == 0x205f;
+    }
+    return false;
+  }
+
+  static bool _isHttpsUrl(String value) {
+    final len = value.length;
+    if (len <= 8) {
+      return false;
+    }
+    // Scheme must be case-insensitive "https://" with no leading whitespace.
+    if ((value.codeUnitAt(0) | 0x20) != 0x68 || // h
+        (value.codeUnitAt(1) | 0x20) != 0x74 || // t
+        (value.codeUnitAt(2) | 0x20) != 0x74 || // t
+        (value.codeUnitAt(3) | 0x20) != 0x70 || // p
+        (value.codeUnitAt(4) | 0x20) != 0x73 || // s
+        value.codeUnitAt(5) != 0x3a || // :
+        value.codeUnitAt(6) != 0x2f || // /
+        value.codeUnitAt(7) != 0x2f) {
+      // /
+      return false;
+    }
+    // Reject trailing BOM (String.trim() trims \uFEFF even though it's not \p{Z}).
+    if (value.codeUnitAt(len - 1) == 0xfeff) {
+      return false;
+    }
+
+    final flags = _asciiFlags;
+    var i = 8;
+    var section = 0; // 0=authority, 1=path, 2=query, 3=fragment
+    var needsUriParse = false;
+    var inPort = false;
+    var port = 0;
+    var portDigits = 0;
+    var hostLen = 0;
+
+    if (value.codeUnitAt(i) == 0x5b) {
+      // IPv6 literal authority: delegate exact syntax check to Uri.parse after
+      // enforcing our raw host/path/character rules in this single pass.
+      needsUriParse = true;
+      i += 1;
+      var closed = false;
+      while (i < len) {
+        final c = value.codeUnitAt(i);
+        if (c == 0x5d) {
+          closed = true;
+          i += 1;
+          break;
+        }
+        if (c < 128) {
+          if ((flags[c] & _flagForbidden) != 0 ||
+              c == 0x2f || // /
+              c == 0x3f || // ?
+              c == 0x23 || // #
+              c == 0x40 || // @
+              c == 0x25 || // %
+              c == 0x5b) {
+            // [
+            return false;
+          }
+        } else if (_isInvalidNonAsciiCodeUnit(c)) {
+          return false;
+        }
+        hostLen += 1;
+        i += 1;
+      }
+      if (!closed || hostLen == 0) {
+        return false;
+      }
+      if (i < len) {
+        final next = value.codeUnitAt(i);
+        if (next == 0x3a) {
+          inPort = true;
+          i += 1;
+        } else if (next == 0x2f) {
+          section = 1;
+          i += 1;
+        } else if (next == 0x3f) {
+          section = 2;
+          i += 1;
+        } else if (next == 0x23) {
+          section = 3;
+          i += 1;
+        } else {
+          return false;
+        }
+      }
+    }
+
+    // Remaining authority (hostname + optional port, or IPv6 optional port).
+    if (section == 0) {
+      while (i < len) {
+        final c = value.codeUnitAt(i);
+        if (c == 0x2f) {
+          section = 1;
+          i += 1;
+          break;
+        }
+        if (c == 0x3f) {
+          section = 2;
+          i += 1;
+          break;
+        }
+        if (c == 0x23) {
+          section = 3;
+          i += 1;
+          break;
+        }
+        if (c < 128) {
+          final f = flags[c];
+          if ((f & _flagForbidden) != 0 ||
+              c == 0x40 || // @
+              c == 0x5b || // [
+              c == 0x5d) {
+            // ]
+            return false;
+          }
+          if (inPort) {
+            if (c < 0x30 || c > 0x39) {
+              return false;
+            }
+            portDigits += 1;
+            port = port * 10 + (c - 0x30);
+            if (port > 65535) {
+              return false;
+            }
+          } else if (c == 0x3a) {
+            inPort = true;
+          } else if (c == 0x25) {
+            return false;
+          } else {
+            hostLen += 1;
+            if ((f & _flagHost) == 0) {
+              needsUriParse = true;
+            }
+          }
+        } else {
+          if (_isInvalidNonAsciiCodeUnit(c) || inPort) {
+            return false;
+          }
+          hostLen += 1;
+          needsUriParse = true;
+        }
+        i += 1;
+      }
+      if (hostLen == 0) {
+        return false;
+      }
+      if (inPort) {
+        if (portDigits > 0) {
+          if (port == 0 || port > 65535) {
+            return false;
+          }
+        } else {
+          needsUriParse = true;
+        }
+      }
+    }
+
+    // Path (section 1), query (section 2), and fragment (section 3).
+    while (i < len) {
+      final c = value.codeUnitAt(i);
+      if (c < 128) {
+        if ((flags[c] & _flagForbidden) != 0) {
+          return false;
+        }
+        if (c == 0x25) {
+          if (i + 2 >= len) {
+            return false;
+          }
+          final h1 = value.codeUnitAt(i + 1);
+          final h2 = value.codeUnitAt(i + 2);
+          if (h1 >= 128 ||
+              h2 >= 128 ||
+              (flags[h1] & _flagHex) == 0 ||
+              (flags[h2] & _flagHex) == 0) {
+            return false;
+          }
+          i += 3;
+          continue;
+        }
+        if (section == 1) {
+          if (c == 0x5b || c == 0x5d) {
+            return false;
+          }
+          if (c == 0x3f) {
+            section = 2;
+          } else if (c == 0x23) {
+            section = 3;
+          }
+        } else if (section == 2) {
+          if (c == 0x23) {
+            section = 3;
+          }
+        } else if (c == 0x23) {
+          // A second '#' is rejected by java.net.URI.
+          return false;
+        }
+      } else if (_isInvalidNonAsciiCodeUnit(c)) {
+        return false;
+      }
+      i += 1;
+    }
+
+    if (!needsUriParse) {
+      return true;
+    }
+
     try {
       final uri = Uri.parse(value);
       // Not Uri.isAbsolute: it is false for any URI with a fragment, which
@@ -916,31 +1307,10 @@ class AsyncWallpaper {
       return uri.isScheme('https') &&
           uri.hasAuthority &&
           uri.host.isNotEmpty &&
-          !_hasInvalidRawAuthorityOrPath(value) &&
           (!uri.hasPort || (uri.port > 0 && uri.port <= 65535));
     } on FormatException {
       return false;
     }
-  }
-
-  // Checks the raw URL for what Uri.parse normalizes but Android's
-  // HttpsSourceUrlParser rejects: any '@' in the authority, a '%' in the host,
-  // and '[' or ']' in the path.
-  static bool _hasInvalidRawAuthorityOrPath(String value) {
-    final authorityStart = value.indexOf('://') + 3;
-    var authorityEnd = value.indexOf(RegExp(r'[/\?#]'), authorityStart);
-    if (authorityEnd < 0) authorityEnd = value.length;
-    final authority = value.substring(authorityStart, authorityEnd);
-    final hostEnd = authority.startsWith('[')
-        ? authority.indexOf(']') + 1
-        : !authority.contains(':')
-        ? authority.length
-        : authority.indexOf(':');
-    var pathEnd = value.indexOf(RegExp(r'[\?#]'), authorityEnd);
-    if (pathEnd < 0) pathEnd = value.length;
-    return authority.contains('@') ||
-        (hostEnd > 0 && authority.substring(0, hostEnd).contains('%')) ||
-        value.substring(authorityEnd, pathEnd).contains(RegExp(r'[\[\]]'));
   }
 
   static bool _isContentUri(String value) {

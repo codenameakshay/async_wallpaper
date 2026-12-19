@@ -89,7 +89,7 @@ class VideoLiveWallpaper : WallpaperService() {
       if (action == WALLPAPER_COMMAND_REAPPLY) {
         synchronized(lifecycleLock) {
           if (stateMachine.onAssetReapplied() == VideoPlaybackAction.PREPARE) {
-            releasePlayerLocked()
+            releasePlayerLocked(keepFitRenderer = true)
             preparePlayerLocked(surfaceHolder)
           }
         }
@@ -111,6 +111,7 @@ class VideoLiveWallpaper : WallpaperService() {
         }
       } catch (error: Exception) {
         Log.w(TAG, "No readable live wallpaper video at ${VideoWallpaperRepository(filesDir).activeFile}", error)
+        releaseFitRendererLocked()
         stateMachine.onPlayerError()
         return
       }
@@ -120,6 +121,7 @@ class VideoLiveWallpaper : WallpaperService() {
       } catch (error: Exception) {
         snapshot.close()
         Log.e(TAG, "Unable to create live wallpaper player", error)
+        releaseFitRendererLocked()
         stateMachine.onPlayerError()
         return
       }
@@ -153,10 +155,18 @@ class VideoLiveWallpaper : WallpaperService() {
         }
         if (snapshot.scaleMode.usesFitRenderer()) {
           val frame = holder.surfaceFrame
-          fitRenderer = VideoFitRenderer.create(holder.surface, frame.width(), frame.height())
-          if (fitRenderer == null) {
-            Log.e(TAG, "fitCenter needs OpenGL ES 2; the video fills the screen without letterboxing")
+          val existingRenderer = fitRenderer
+          if (existingRenderer != null && existingRenderer.isUsable()) {
+            existingRenderer.resetForNewVideo(frame.width(), frame.height())
+          } else {
+            releaseFitRendererLocked()
+            fitRenderer = VideoFitRenderer.create(holder.surface, frame.width(), frame.height())
+            if (fitRenderer == null) {
+              Log.e(TAG, "fitCenter needs OpenGL ES 2; the video fills the screen without letterboxing")
+            }
           }
+        } else {
+          releaseFitRendererLocked()
         }
         player.setSurface(fitRenderer?.inputSurface ?: holder.surface)
         player.setDataSource(snapshot.input.fd)
@@ -212,17 +222,25 @@ class VideoLiveWallpaper : WallpaperService() {
      * The only release path. Clearing the references first makes it idempotent. The player stops
      * producing frames before the fit renderer frees its surface.
      */
-    private fun releasePlayerLocked() {
+    private fun releasePlayerLocked(keepFitRenderer: Boolean = false) {
       val player = mediaPlayer
-      val renderer = fitRenderer
+      val renderer = if (keepFitRenderer) null else fitRenderer
       mediaPlayer = null
-      fitRenderer = null
+      if (!keepFitRenderer) {
+        fitRenderer = null
+      }
       playerGeneration += 1L
       if (player != null) {
         runCatching { player.release() }
           .onFailure { error -> Log.w(TAG, "Failed to release live wallpaper player", error) }
       }
       renderer?.release()
+    }
+
+    private fun releaseFitRendererLocked() {
+      val renderer = fitRenderer ?: return
+      fitRenderer = null
+      renderer.release()
     }
 
     private fun isCurrentPlayer(candidate: MediaPlayer, generation: Long): Boolean {

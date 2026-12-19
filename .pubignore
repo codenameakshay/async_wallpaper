@@ -76,7 +76,11 @@ build/
 
 # FVM Version Cache
 .fvm/
-# Keep screenshots out of the published archive.
+# Keep screenshots and local benchmark harnesses out of the published archive.
 # README links to GitHub raw URLs, so the package does not need local copies.
 screenshots/
 **/*.gif
+tool/benchmarks/
+tool/ios_download_tests/benchmark.swift
+tool/ios_download_tests/run_benchmark.sh
+android/src/androidTest/

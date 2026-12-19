@@ -3,14 +3,17 @@ package com.codenameakshay.async_wallpaper
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES20
+import android.opengl.GLUtils
 import android.view.Surface
 import androidx.core.graphics.scale
+import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -64,14 +67,6 @@ class GlRenderer(
   }
 
   private val appContext = context.applicationContext
-  private val quad: FloatBuffer = ByteBuffer
-    .allocateDirect(FULL_SCREEN_QUAD.size * Float.SIZE_BYTES)
-    .order(ByteOrder.nativeOrder())
-    .asFloatBuffer()
-    .apply {
-      put(FULL_SCREEN_QUAD)
-      position(0)
-    }
 
   private var ownerThread: Thread? = null
   private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -79,19 +74,56 @@ class GlRenderer(
   private var eglConfig: EGLConfig? = null
   private var windowSurface: EGLSurface = EGL14.EGL_NO_SURFACE
   private var cleanupSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+  private var currentEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
   private var attachedSurface: Surface? = null
   private var program = 0
+  private var vboId = 0
+  private var fallbackQuad: FloatBuffer? = null
   private var positionAttribute = -1
   private var textureIds = IntArray(0)
-  private val uniformLocations = HashMap<String, Int>()
+  private var uTimeLoc = -1
+  private var uResolutionLoc = -1
+  private var uTouchLoc = -1
+  private var uOffsetLoc = -1
+  private var uTiltLoc = -1
+  private val uTextureLocs = IntArray(ShaderProgramValidator.MAX_TEXTURE_COUNT) { -1 }
   private var maxTextureSize = 0
   private var viewportWidth = 1
   private var viewportHeight = 1
+  private var lastViewportWidth = -1
+  private var lastViewportHeight = -1
+  private var lastResolutionWidth = -1
+  private var lastResolutionHeight = -1
+  private var lastTouchX = Float.NaN
+  private var lastTouchY = Float.NaN
+  private var lastOffsetX = Float.NaN
+  private var lastOffsetY = Float.NaN
+  private var lastTiltX = Float.NaN
+  private var lastTiltY = Float.NaN
+  /**
+   * Performance trade-off: `glGetError()` forces a synchronous CPU/GPU pipeline flush on mobile
+   * tile-based GPUs, so it is checked on the first draw after GL resource setup or viewport/surface
+   * changes rather than on every steady-state frame (EGL swap/context-loss errors are still checked
+   * every frame via `eglSwapBuffers`).
+   */
+  private var verifyDrawErrors = true
   private var lastShaderLog: String? = null
 
   /** True when the linked program reads `u_tilt`, so the tilt sensor is worth running. */
   val usesTilt: Boolean
-    get() = (uniformLocations["u_tilt"] ?: -1) >= 0
+    get() = uTiltLoc >= 0
+
+  /** True when the linked program reads `u_time`, requiring continuous animation frames. */
+  val usesTime: Boolean
+    get() = uTimeLoc >= 0
+
+  /** True when the linked program reads `u_touch`. */
+  val usesTouch: Boolean
+    get() = uTouchLoc >= 0
+
+  /** True when the linked program reads `u_offset`. */
+  val usesOffset: Boolean
+    get() = uOffsetLoc >= 0
 
   /** Attaches the renderer to the current WallpaperService surface without drawing a frame. */
   fun attachSurface(surface: Surface, width: Int, height: Int): Result {
@@ -132,8 +164,14 @@ class GlRenderer(
     assertRenderThread()
     viewportWidth = max(1, width)
     viewportHeight = max(1, height)
+    verifyDrawErrors = true
     if (windowSurface != EGL14.EGL_NO_SURFACE && makeCurrent(windowSurface)) {
       GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
+      lastViewportWidth = viewportWidth
+      lastViewportHeight = viewportHeight
+    } else {
+      lastViewportWidth = -1
+      lastViewportHeight = -1
     }
   }
 
@@ -147,9 +185,11 @@ class GlRenderer(
       return eglFailure("make window surface current for draw")
     }
 
-    ensureGlResources().let { resources ->
-      if (resources !is Result.Success) {
-        return resources
+    if (program == 0) {
+      ensureGlResources().let { resources ->
+        if (resources !is Result.Success) {
+          return resources
+        }
       }
     }
 
@@ -157,38 +197,59 @@ class GlRenderer(
     val height = max(1, frame.height)
     viewportWidth = width
     viewportHeight = height
-    clearGlErrors()
-    GLES20.glViewport(0, 0, width, height)
-    GLES20.glClearColor(0f, 0f, 0f, 1f)
-    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-    GLES20.glUseProgram(program)
-    GLES20.glEnableVertexAttribArray(positionAttribute)
-    quad.position(0)
-    GLES20.glVertexAttribPointer(
-      positionAttribute,
-      POSITION_COMPONENTS,
-      GLES20.GL_FLOAT,
-      false,
-      0,
-      quad,
-    )
-
-    setFloat("u_time", frame.elapsedSeconds)
-    setVec2("u_resolution", width.toFloat(), height.toFloat())
-    setVec2("u_touch", frame.touchX, frame.touchY)
-    setVec2("u_offset", frame.offsetX, frame.offsetY)
-    setVec2("u_tilt", frame.tiltX, frame.tiltY)
-    textureIds.forEachIndexed { index, texture ->
-      GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + index)
-      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
-      setInt("u_texture$index", index)
+    val checkErrors = verifyDrawErrors
+    if (checkErrors) {
+      clearGlErrors()
     }
-    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, VERTEX_COUNT)
-    GLES20.glDisableVertexAttribArray(positionAttribute)
+    if (width != lastViewportWidth || height != lastViewportHeight) {
+      GLES20.glViewport(0, 0, width, height)
+      lastViewportWidth = width
+      lastViewportHeight = height
+    }
+    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+    if (vboId == 0) {
+      val quad = fallbackQuad ?: allocateQuadBuffer().also { fallbackQuad = it }
+      quad.position(0)
+      GLES20.glVertexAttribPointer(
+        positionAttribute,
+        POSITION_COMPONENTS,
+        GLES20.GL_FLOAT,
+        false,
+        0,
+        quad,
+      )
+    }
 
-    takeGlError()?.let { error ->
-      return Result.Failure(ERROR_GL_DRAW_FAILED, "OpenGL draw failed with error 0x${error.toString(16)}.")
+    if (uTimeLoc >= 0) {
+      GLES20.glUniform1f(uTimeLoc, frame.elapsedSeconds)
+    }
+    if (uResolutionLoc >= 0 && (width != lastResolutionWidth || height != lastResolutionHeight)) {
+      GLES20.glUniform2f(uResolutionLoc, width.toFloat(), height.toFloat())
+      lastResolutionWidth = width
+      lastResolutionHeight = height
+    }
+    if (uTouchLoc >= 0 && (frame.touchX != lastTouchX || frame.touchY != lastTouchY)) {
+      GLES20.glUniform2f(uTouchLoc, frame.touchX, frame.touchY)
+      lastTouchX = frame.touchX
+      lastTouchY = frame.touchY
+    }
+    if (uOffsetLoc >= 0 && (frame.offsetX != lastOffsetX || frame.offsetY != lastOffsetY)) {
+      GLES20.glUniform2f(uOffsetLoc, frame.offsetX, frame.offsetY)
+      lastOffsetX = frame.offsetX
+      lastOffsetY = frame.offsetY
+    }
+    if (uTiltLoc >= 0 && (frame.tiltX != lastTiltX || frame.tiltY != lastTiltY)) {
+      GLES20.glUniform2f(uTiltLoc, frame.tiltX, frame.tiltY)
+      lastTiltX = frame.tiltX
+      lastTiltY = frame.tiltY
+    }
+    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, VERTEX_COUNT)
+
+    if (checkErrors) {
+      takeGlError()?.let { error ->
+        return Result.Failure(ERROR_GL_DRAW_FAILED, "OpenGL draw failed with error 0x${error.toString(16)}.")
+      }
+      verifyDrawErrors = false
     }
     if (!EGL14.eglSwapBuffers(eglDisplay, windowSurface)) {
       return eglFailure("swap buffers")
@@ -348,8 +409,13 @@ class GlRenderer(
       releaseGlResources()
       return Result.Failure(ERROR_PROGRAM_LINK_FAILED, "Built-in position attribute was optimized away.")
     }
-    RENDERER_UNIFORM_NAMES.forEach { name ->
-      uniformLocations[name] = GLES20.glGetUniformLocation(program, name)
+    uTimeLoc = GLES20.glGetUniformLocation(program, "u_time")
+    uResolutionLoc = GLES20.glGetUniformLocation(program, "u_resolution")
+    uTouchLoc = GLES20.glGetUniformLocation(program, "u_touch")
+    uOffsetLoc = GLES20.glGetUniformLocation(program, "u_offset")
+    uTiltLoc = GLES20.glGetUniformLocation(program, "u_tilt")
+    for (index in 0 until ShaderProgramValidator.MAX_TEXTURE_COUNT) {
+      uTextureLocs[index] = GLES20.glGetUniformLocation(program, TEXTURE_UNIFORM_NAMES[index])
     }
     maxTextureSize = queryMaxTextureSize()
     if (maxTextureSize <= 0) {
@@ -362,6 +428,44 @@ class GlRenderer(
       releaseGlResources()
       return textureResult
     }
+
+    val quadBuffer = allocateQuadBuffer()
+    val buffers = IntArray(1)
+    GLES20.glGenBuffers(1, buffers, 0)
+    vboId = buffers[0]
+    if (vboId != 0) {
+      GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboId)
+      GLES20.glBufferData(
+        GLES20.GL_ARRAY_BUFFER,
+        FULL_SCREEN_QUAD.size * Float.SIZE_BYTES,
+        quadBuffer,
+        GLES20.GL_STATIC_DRAW,
+      )
+      fallbackQuad = null
+    } else {
+      fallbackQuad = quadBuffer
+    }
+
+    // Bind invariant GLES2 pipeline state once for this context/program.
+    GLES20.glClearColor(0f, 0f, 0f, 1f)
+    GLES20.glUseProgram(program)
+    GLES20.glEnableVertexAttribArray(positionAttribute)
+    if (vboId != 0) {
+      GLES20.glVertexAttribPointer(positionAttribute, POSITION_COMPONENTS, GLES20.GL_FLOAT, false, 0, 0)
+    } else {
+      quadBuffer.position(0)
+      GLES20.glVertexAttribPointer(positionAttribute, POSITION_COMPONENTS, GLES20.GL_FLOAT, false, 0, quadBuffer)
+    }
+    for (index in textureIds.indices) {
+      GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + index)
+      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureIds[index])
+      val loc = uTextureLocs[index]
+      if (loc >= 0) {
+        GLES20.glUniform1i(loc, index)
+      }
+    }
+    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+    resetCachedDrawState()
     return Result.Success
   }
 
@@ -512,20 +616,25 @@ class GlRenderer(
         ?: throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture image could not be converted to RGBA.")
     }
     try {
-      val pixels = ByteArray(rgba.rowBytes * rgba.height)
-      rgba.copyPixelsToBuffer(ByteBuffer.wrap(pixels))
-      flipRowsInPlace(pixels, rgba.rowBytes)
-      GLES20.glTexImage2D(
-        GLES20.GL_TEXTURE_2D,
-        0,
-        GLES20.GL_RGBA,
-        rgba.width,
-        rgba.height,
-        0,
-        GLES20.GL_RGBA,
-        GLES20.GL_UNSIGNED_BYTE,
-        ByteBuffer.wrap(pixels),
-      )
+      val flipped = try {
+        val flipMatrix = Matrix().apply { setScale(1f, -1f) }
+        Bitmap.createBitmap(rgba, 0, 0, rgba.width, rgba.height, flipMatrix, false)
+      } catch (_: Exception) {
+        null
+      }
+      if (flipped != null) {
+        try {
+          GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, flipped, 0)
+          return
+        } catch (_: Exception) {
+          // Fall back to explicit row-flip upload if GLUtils rejects the bitmap format.
+        } finally {
+          if (flipped !== rgba) {
+            flipped.recycle()
+          }
+        }
+      }
+      uploadUprightFallback(rgba)
     } finally {
       if (rgba !== bitmap) {
         rgba.recycle()
@@ -533,8 +642,28 @@ class GlRenderer(
     }
   }
 
+  private fun uploadUprightFallback(rgba: Bitmap) {
+    val pixels = ByteArray(rgba.rowBytes * rgba.height)
+    rgba.copyPixelsToBuffer(ByteBuffer.wrap(pixels))
+    flipRowsInPlace(pixels, rgba.rowBytes)
+    GLES20.glTexImage2D(
+      GLES20.GL_TEXTURE_2D,
+      0,
+      GLES20.GL_RGBA,
+      rgba.width,
+      rgba.height,
+      0,
+      GLES20.GL_RGBA,
+      GLES20.GL_UNSIGNED_BYTE,
+      ByteBuffer.wrap(pixels),
+    )
+  }
+
   @Throws(IOException::class, TextureLoadException::class)
   private fun decodeTexture(source: GlTextureSource): Bitmap {
+    if (source is GlTextureSource.FilePath) {
+      return decodeTextureFile(source.path)
+    }
     val bytes = readTextureBytes(source)
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -546,6 +675,42 @@ class GlRenderer(
       bytes,
       0,
       bytes.size,
+      BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+      },
+    ) ?: throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture image could not be decoded.")
+    if (decoded.width <= 0 || decoded.height <= 0) {
+      decoded.recycle()
+      throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture image has invalid dimensions.")
+    }
+    return scaleToTextureLimit(decoded)
+  }
+
+  @Throws(TextureLoadException::class)
+  private fun decodeTextureFile(path: String): Bitmap {
+    val file = File(path)
+    if (!file.isFile || !file.canRead()) {
+      throw TextureLoadException(ERROR_TEXTURE_SOURCE_UNAVAILABLE, "Texture file is unavailable.")
+    }
+    val length = file.length()
+    if (length > ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES) {
+      throw TextureLoadException(
+        ShaderProgramValidator.ErrorCode.TEXTURE_SOURCE_TOO_LARGE.wireCode,
+        "Texture file exceeds the configured byte limit.",
+      )
+    }
+    if (length <= 0L) {
+      throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture source is not a decodable image.")
+    }
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+      throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture source is not a decodable image.")
+    }
+    val sampleSize = calculateSampleSize(bounds.outWidth, bounds.outHeight)
+    val decoded = BitmapFactory.decodeFile(
+      path,
       BitmapFactory.Options().apply {
         inSampleSize = sampleSize
         inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -618,26 +783,13 @@ class GlRenderer(
     return value[0]
   }
 
-  private fun setFloat(name: String, value: Float) {
-    uniformLocations[name]?.takeIf { it >= 0 }?.let { location ->
-      GLES20.glUniform1f(location, value)
-    }
-  }
-
-  private fun setVec2(name: String, x: Float, y: Float) {
-    uniformLocations[name]?.takeIf { it >= 0 }?.let { location ->
-      GLES20.glUniform2f(location, x, y)
-    }
-  }
-
-  private fun setInt(name: String, value: Int) {
-    uniformLocations[name]?.takeIf { it >= 0 }?.let { location ->
-      GLES20.glUniform1i(location, value)
-    }
-  }
-
   private fun makeCurrent(surface: EGLSurface): Boolean {
-    return EGL14.eglMakeCurrent(eglDisplay, surface, surface, eglContext)
+    if (currentEglSurface == surface && surface != EGL14.EGL_NO_SURFACE) {
+      return true
+    }
+    val ok = EGL14.eglMakeCurrent(eglDisplay, surface, surface, eglContext)
+    currentEglSurface = if (ok) surface else EGL14.EGL_NO_SURFACE
+    return ok
   }
 
   private fun makeCleanupSurfaceCurrent(): Boolean {
@@ -663,6 +815,7 @@ class GlRenderer(
         EGL14.EGL_NO_SURFACE,
         EGL14.EGL_NO_CONTEXT,
       )
+      currentEglSurface = EGL14.EGL_NO_SURFACE
     }
     EGL14.eglDestroySurface(eglDisplay, windowSurface)
     windowSurface = EGL14.EGL_NO_SURFACE
@@ -670,6 +823,11 @@ class GlRenderer(
   }
 
   private fun releaseGlResources() {
+    if (vboId != 0) {
+      GLES20.glDeleteBuffers(1, intArrayOf(vboId), 0)
+      vboId = 0
+    }
+    fallbackQuad = null
     if (textureIds.isNotEmpty()) {
       GLES20.glDeleteTextures(textureIds.size, textureIds, 0)
       textureIds = IntArray(0)
@@ -679,13 +837,40 @@ class GlRenderer(
       program = 0
     }
     positionAttribute = -1
-    uniformLocations.clear()
+    clearUniformLocations()
+    resetCachedDrawState()
     maxTextureSize = 0
+  }
+
+  private fun clearUniformLocations() {
+    uTimeLoc = -1
+    uResolutionLoc = -1
+    uTouchLoc = -1
+    uOffsetLoc = -1
+    uTiltLoc = -1
+    uTextureLocs.fill(-1)
+  }
+
+  private fun resetCachedDrawState() {
+    lastViewportWidth = -1
+    lastViewportHeight = -1
+    lastResolutionWidth = -1
+    lastResolutionHeight = -1
+    lastTouchX = Float.NaN
+    lastTouchY = Float.NaN
+    lastOffsetX = Float.NaN
+    lastOffsetY = Float.NaN
+    lastTiltX = Float.NaN
+    lastTiltY = Float.NaN
+    verifyDrawErrors = true
   }
 
   private fun eglFailure(operation: String): Result {
     return when (val error = EGL14.eglGetError()) {
-      EGL14.EGL_CONTEXT_LOST -> Result.ContextLost
+      EGL14.EGL_CONTEXT_LOST -> {
+        currentEglSurface = EGL14.EGL_NO_SURFACE
+        Result.ContextLost
+      }
       EGL14.EGL_BAD_SURFACE,
       EGL14.EGL_BAD_NATIVE_WINDOW,
       -> Result.SurfaceLost
@@ -723,11 +908,15 @@ class GlRenderer(
     eglConfig = null
     windowSurface = EGL14.EGL_NO_SURFACE
     cleanupSurface = EGL14.EGL_NO_SURFACE
+    currentEglSurface = EGL14.EGL_NO_SURFACE
     attachedSurface = null
     program = 0
+    vboId = 0
+    fallbackQuad = null
     positionAttribute = -1
     textureIds = IntArray(0)
-    uniformLocations.clear()
+    clearUniformLocations()
+    resetCachedDrawState()
     maxTextureSize = 0
     lastShaderLog = null
   }
@@ -737,20 +926,20 @@ class GlRenderer(
     override val message: String,
   ) : IOException(message)
 
-  private companion object {
-    private const val POSITION_ATTRIBUTE = "a_position"
+  internal companion object {
+    internal const val POSITION_ATTRIBUTE = "a_position"
     private const val POSITION_COMPONENTS = 2
     private const val VERTEX_COUNT = 4
     private const val MAX_SAMPLE_SIZE = 1 shl 30
-    private const val MAX_GL_LOG_CHARS = 1024
+    internal const val MAX_GL_LOG_CHARS = 1024
 
-    private const val ERROR_EGL_UNAVAILABLE = "egl-unavailable"
+    internal const val ERROR_EGL_UNAVAILABLE = "egl-unavailable"
     private const val ERROR_EGL_INITIALIZATION_FAILED = "egl-initialization-failed"
-    private const val ERROR_EGL_OPERATION_FAILED = "egl-operation-failed"
-    private const val ERROR_VERTEX_SHADER_COMPILATION_FAILED = "vertex-shader-compilation-failed"
-    private val ERROR_FRAGMENT_SHADER_COMPILATION_FAILED = ShaderProgramValidator.ErrorCode.SHADER_COMPILATION_FAILED.wireCode
-    private val ERROR_PROGRAM_LINK_FAILED = ShaderProgramValidator.ErrorCode.SHADER_LINK_FAILED.wireCode
-    private const val ERROR_PBUFFER_UNAVAILABLE = "egl-pbuffer-unavailable"
+    internal const val ERROR_EGL_OPERATION_FAILED = "egl-operation-failed"
+    internal const val ERROR_VERTEX_SHADER_COMPILATION_FAILED = "vertex-shader-compilation-failed"
+    internal val ERROR_FRAGMENT_SHADER_COMPILATION_FAILED = ShaderProgramValidator.ErrorCode.SHADER_COMPILATION_FAILED.wireCode
+    internal val ERROR_PROGRAM_LINK_FAILED = ShaderProgramValidator.ErrorCode.SHADER_LINK_FAILED.wireCode
+    internal const val ERROR_PBUFFER_UNAVAILABLE = "egl-pbuffer-unavailable"
     private const val ERROR_TEXTURE_LIMIT_UNAVAILABLE = "texture-limit-unavailable"
     private const val ERROR_TEXTURE_ALLOCATION_FAILED = "texture-allocation-failed"
     private const val ERROR_TEXTURE_SOURCE_UNAVAILABLE = "texture-source-unavailable"
@@ -769,19 +958,14 @@ class GlRenderer(
       1f,
     )
 
-    private val RENDERER_UNIFORM_NAMES = listOf(
-      "u_time",
-      "u_resolution",
-      "u_touch",
-      "u_offset",
-      "u_tilt",
+    private val TEXTURE_UNIFORM_NAMES = arrayOf(
       "u_texture0",
       "u_texture1",
       "u_texture2",
       "u_texture3",
     )
 
-    private const val SAFE_VERTEX_SHADER = """
+    internal const val SAFE_VERTEX_SHADER = """
       attribute vec2 a_position;
       varying vec2 v_uv;
 
@@ -791,9 +975,219 @@ class GlRenderer(
       }
     """
 
+    private fun allocateQuadBuffer(): FloatBuffer = ByteBuffer
+      .allocateDirect(FULL_SCREEN_QUAD.size * Float.SIZE_BYTES)
+      .order(ByteOrder.nativeOrder())
+      .asFloatBuffer()
+      .apply {
+        put(FULL_SCREEN_QUAD)
+        position(0)
+      }
+
     private fun ceilDiv(numerator: Long, denominator: Long): Long {
       return ((numerator - 1L) / denominator) + 1L
     }
+  }
+}
+
+/**
+ * Reusable 1x1 EGL pbuffer + pre-compiled built-in vertex shader session for driver shader
+ * verification. Must be owned and used exclusively by one worker thread.
+ */
+internal class ShaderCheckSession {
+  private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+  private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+  private var pbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+  private var vertexShader = 0
+  private var lastShaderLog: String? = null
+
+  fun check(fragmentShaderSource: String): GlRenderer.Result {
+    ensureReady()?.let { failure ->
+      release()
+      return failure
+    }
+    val fragmentShader = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShaderSource)
+      ?: return shaderCompileFailure(
+        GlRenderer.ERROR_FRAGMENT_SHADER_COMPILATION_FAILED,
+        "The fragment shader failed to compile.",
+        lastShaderLog,
+      )
+    val linkedProgram = GLES20.glCreateProgram()
+    if (linkedProgram == 0) {
+      GLES20.glDeleteShader(fragmentShader)
+      return GlRenderer.Result.Failure(ERROR_GL_OBJECT_ALLOCATION_FAILED, "Unable to allocate an OpenGL program.")
+    }
+    GLES20.glAttachShader(linkedProgram, vertexShader)
+    GLES20.glAttachShader(linkedProgram, fragmentShader)
+    GLES20.glBindAttribLocation(linkedProgram, 0, GlRenderer.POSITION_ATTRIBUTE)
+    GLES20.glLinkProgram(linkedProgram)
+    val linkStatus = IntArray(1)
+    GLES20.glGetProgramiv(linkedProgram, GLES20.GL_LINK_STATUS, linkStatus, 0)
+    val log = if (linkStatus[0] != GLES20.GL_TRUE) {
+      GLES20.glGetProgramInfoLog(linkedProgram).take(GlRenderer.MAX_GL_LOG_CHARS)
+    } else {
+      null
+    }
+    GLES20.glDetachShader(linkedProgram, vertexShader)
+    GLES20.glDetachShader(linkedProgram, fragmentShader)
+    GLES20.glDeleteShader(fragmentShader)
+    GLES20.glDeleteProgram(linkedProgram)
+    if (linkStatus[0] != GLES20.GL_TRUE) {
+      return GlRenderer.Result.Failure(
+        GlRenderer.ERROR_PROGRAM_LINK_FAILED,
+        "The fragment shader could not link with the built-in vertex shader.",
+        log,
+      )
+    }
+    return GlRenderer.Result.Success
+  }
+
+  fun release() {
+    if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+      reset()
+      return
+    }
+    if (pbufferSurface != EGL14.EGL_NO_SURFACE &&
+      eglContext != EGL14.EGL_NO_CONTEXT &&
+      EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)
+    ) {
+      if (vertexShader != 0) {
+        GLES20.glDeleteShader(vertexShader)
+      }
+    }
+    EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+    if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
+      EGL14.eglDestroySurface(eglDisplay, pbufferSurface)
+    }
+    if (eglContext != EGL14.EGL_NO_CONTEXT) {
+      EGL14.eglDestroyContext(eglDisplay, eglContext)
+    }
+    EGL14.eglTerminate(eglDisplay)
+    EGL14.eglReleaseThread()
+    reset()
+  }
+
+  private fun ensureReady(): GlRenderer.Result? {
+    if (eglDisplay != EGL14.EGL_NO_DISPLAY &&
+      eglContext != EGL14.EGL_NO_CONTEXT &&
+      pbufferSurface != EGL14.EGL_NO_SURFACE &&
+      vertexShader != 0
+    ) {
+      if (EGL14.eglGetCurrentContext() == eglContext && EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW) == pbufferSurface) {
+        return null
+      }
+      if (EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)) {
+        return null
+      }
+      release()
+    }
+
+    eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+    if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+      return GlRenderer.Result.Failure(GlRenderer.ERROR_EGL_UNAVAILABLE, "Unable to obtain an EGL display.")
+    }
+    val versions = IntArray(2)
+    if (!EGL14.eglInitialize(eglDisplay, versions, 0, versions, 1)) {
+      return eglFailure("initialize EGL")
+    }
+    val config = chooseEglConfig(EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT)
+      ?: chooseEglConfig(EGL14.EGL_PBUFFER_BIT)
+      ?: return GlRenderer.Result.Failure(
+        GlRenderer.ERROR_PBUFFER_UNAVAILABLE,
+        "EGL exposes no pbuffer surface for a shader check.",
+      )
+    eglContext = EGL14.eglCreateContext(
+      eglDisplay,
+      config,
+      EGL14.EGL_NO_CONTEXT,
+      intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE),
+      0,
+    )
+    if (eglContext == EGL14.EGL_NO_CONTEXT) {
+      return eglFailure("create GLES2 context")
+    }
+    pbufferSurface = EGL14.eglCreatePbufferSurface(
+      eglDisplay,
+      config,
+      intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE),
+      0,
+    )
+    if (pbufferSurface == EGL14.EGL_NO_SURFACE) {
+      return GlRenderer.Result.Failure(
+        GlRenderer.ERROR_PBUFFER_UNAVAILABLE,
+        "EGL exposes no pbuffer surface for a shader check.",
+      )
+    }
+    if (!EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)) {
+      return eglFailure("make pbuffer current")
+    }
+    vertexShader = compileShader(GLES20.GL_VERTEX_SHADER, GlRenderer.SAFE_VERTEX_SHADER)
+      ?: return shaderCompileFailure(
+        GlRenderer.ERROR_VERTEX_SHADER_COMPILATION_FAILED,
+        "The built-in vertex shader could not compile.",
+        lastShaderLog,
+      )
+    return null
+  }
+
+  private fun chooseEglConfig(surfaceType: Int): EGLConfig? {
+    val configurations = arrayOfNulls<EGLConfig>(1)
+    val count = IntArray(1)
+    val attributes = intArrayOf(
+      EGL14.EGL_RENDERABLE_TYPE,
+      EGL14.EGL_OPENGL_ES2_BIT,
+      EGL14.EGL_SURFACE_TYPE,
+      surfaceType,
+      EGL14.EGL_RED_SIZE,
+      8,
+      EGL14.EGL_GREEN_SIZE,
+      8,
+      EGL14.EGL_BLUE_SIZE,
+      8,
+      EGL14.EGL_ALPHA_SIZE,
+      8,
+      EGL14.EGL_NONE,
+    )
+    if (!EGL14.eglChooseConfig(eglDisplay, attributes, 0, configurations, 0, 1, count, 0) || count[0] <= 0) {
+      return null
+    }
+    return configurations[0]
+  }
+
+  private fun compileShader(type: Int, source: String): Int? {
+    lastShaderLog = null
+    val shader = GLES20.glCreateShader(type)
+    if (shader == 0) {
+      return null
+    }
+    GLES20.glShaderSource(shader, source)
+    GLES20.glCompileShader(shader)
+    val status = IntArray(1)
+    GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
+    if (status[0] == GLES20.GL_TRUE) {
+      return shader
+    }
+    lastShaderLog = GLES20.glGetShaderInfoLog(shader).take(GlRenderer.MAX_GL_LOG_CHARS)
+    GLES20.glDeleteShader(shader)
+    return null
+  }
+
+  private fun eglFailure(operation: String): GlRenderer.Result {
+    return when (val error = EGL14.eglGetError()) {
+      EGL14.EGL_CONTEXT_LOST -> GlRenderer.Result.ContextLost
+      else -> GlRenderer.Result.Failure(
+        GlRenderer.ERROR_EGL_OPERATION_FAILED,
+        "$operation failed with EGL error 0x${error.toString(16)}.",
+      )
+    }
+  }
+
+  private fun reset() {
+    eglDisplay = EGL14.EGL_NO_DISPLAY
+    eglContext = EGL14.EGL_NO_CONTEXT
+    pbufferSurface = EGL14.EGL_NO_SURFACE
+    vertexShader = 0
+    lastShaderLog = null
   }
 }
 

@@ -8,7 +8,7 @@ import org.json.JSONObject
 internal data class DailyScheduleEntry(val minuteOfDay: Int, val path: String)
 
 internal data class StoredDailySchedule(val entries: List<DailyScheduleEntry>, val target: Int) {
-  val minutes: List<Int> get() = entries.map { it.minuteOfDay }
+  val minutes: List<Int> = entries.map { it.minuteOfDay }
 }
 
 internal data class DailyScheduleSnapshot(val values: Map<String, *>)
@@ -33,6 +33,7 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
       .putLong(KEY_NEXT_SWITCH_EPOCH_MS, 0L)
       .remove(KEY_LAST_ERROR)
       .commit()
+    cachedSchedule = null
     if (!saved) restore(previous)
     return saved
   }
@@ -40,22 +41,42 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
   fun getSchedule(): StoredDailySchedule? = runCatching {
     if (!isRunning()) return@runCatching null
     val raw = prefs.getString(KEY_ENTRIES, null) ?: return@runCatching null
-    val array = JSONArray(raw)
-    if (array.length() !in MIN_ENTRIES..DailyScheduleRequestValidator.MAX_ENTRIES) return@runCatching null
-    val entries = List(array.length()) { index ->
-      val entry = array.getJSONObject(index)
-      DailyScheduleEntry(entry.getInt(JSON_MINUTE), entry.getString(JSON_PATH))
+    val target = prefs.getInt(KEY_TARGET, TARGET_BOTH)
+    if (target !in 0..TARGET_BOTH) return@runCatching null
+    val cached = cachedSchedule
+    if (cached != null && cached.rawEntries == raw && cached.target == target) {
+      return@runCatching cached.schedule
     }
-    if (entries.any { it.minuteOfDay !in 0 until DailyScheduleMath.MINUTES_PER_DAY || it.path.isBlank() }) return@runCatching null
-    if (entries.map { it.minuteOfDay }.toSet().size != entries.size) return@runCatching null
-    val target = prefs.getInt(KEY_TARGET, TARGET_BOTH).takeIf { it in 0..TARGET_BOTH } ?: return@runCatching null
-    StoredDailySchedule(entries, target)
+    val parsed = parseSchedule(raw, target)
+    cachedSchedule = CachedSchedule(raw, target, parsed)
+    parsed
   }.getOrNull()
 
-  fun isRunning(): Boolean = prefs.all[KEY_IS_RUNNING] as? Boolean ?: false
+  private fun parseSchedule(raw: String, target: Int): StoredDailySchedule? {
+    val array = JSONArray(raw)
+    val length = array.length()
+    if (length !in MIN_ENTRIES..DailyScheduleRequestValidator.MAX_ENTRIES) return null
+    val seenMinutes = BooleanArray(DailyScheduleMath.MINUTES_PER_DAY)
+    val entries = ArrayList<DailyScheduleEntry>(length)
+    for (index in 0 until length) {
+      val entry = array.getJSONObject(index)
+      val minute = entry.getInt(JSON_MINUTE)
+      val path = entry.getString(JSON_PATH)
+      if (minute !in 0 until DailyScheduleMath.MINUTES_PER_DAY || path.isBlank() || seenMinutes[minute]) {
+        return null
+      }
+      seenMinutes[minute] = true
+      entries.add(DailyScheduleEntry(minute, path))
+    }
+    return StoredDailySchedule(entries, target)
+  }
+
+  fun isRunning(): Boolean =
+    runCatching { prefs.getBoolean(KEY_IS_RUNNING, false) }.getOrDefault(false)
 
   fun stop(): Boolean {
     val stopped = stopEditor().commit()
+    cachedSchedule = null
     if (!stopped) stopEditor().apply()
     return stopped
   }
@@ -67,8 +88,13 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
     .putLong(KEY_NEXT_SWITCH_EPOCH_MS, 0L)
     .remove(KEY_LAST_ERROR)
 
-  fun getLastAppliedIndex(): Int? =
-    (prefs.all[KEY_LAST_APPLIED_INDEX] as? Int)?.takeIf { it in 0 until (getSchedule()?.entries?.size ?: 0) }
+  fun getLastAppliedIndex(entryCount: Int): Int? {
+    if (entryCount <= 0) return null
+    val value = runCatching { prefs.getInt(KEY_LAST_APPLIED_INDEX, -1) }.getOrDefault(-1)
+    return value.takeIf { it in 0 until entryCount }
+  }
+
+  fun getLastAppliedIndex(): Int? = getLastAppliedIndex(getSchedule()?.entries?.size ?: 0)
 
   fun recordApplied(index: Int): Boolean {
     val previous = snapshot()
@@ -78,15 +104,14 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
   }
 
   fun clearLastAppliedIndex() {
-    if (!prefs.edit().remove(KEY_LAST_APPLIED_INDEX).commit()) {
-      prefs.edit().remove(KEY_LAST_APPLIED_INDEX).apply()
-    }
+    prefs.edit().remove(KEY_LAST_APPLIED_INDEX).commit()
   }
 
   fun snapshot() = DailyScheduleSnapshot(prefs.all)
 
   fun restore(snapshot: DailyScheduleSnapshot): Boolean {
     val restored = restoreEditor(snapshot).commit()
+    cachedSchedule = null
     if (!restored) restoreEditor(snapshot).apply()
     return restored
   }
@@ -107,13 +132,15 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
     return editor
   }
 
-  fun getNextSwitchEpochMs(): Long = prefs.all[KEY_NEXT_SWITCH_EPOCH_MS] as? Long ?: 0L
+  fun getNextSwitchEpochMs(): Long =
+    runCatching { prefs.getLong(KEY_NEXT_SWITCH_EPOCH_MS, 0L) }.getOrDefault(0L)
 
   fun setNextSwitchEpochMs(epochMs: Long) {
     prefs.edit().putLong(KEY_NEXT_SWITCH_EPOCH_MS, epochMs).commit()
   }
 
-  fun getLastError(): String? = prefs.all[KEY_LAST_ERROR] as? String
+  fun getLastError(): String? =
+    runCatching { prefs.getString(KEY_LAST_ERROR, null) }.getOrNull()
 
   fun setLastError(error: String?) {
     prefs.edit().putString(KEY_LAST_ERROR, error).commit()
@@ -131,5 +158,14 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
     private const val KEY_LAST_ERROR = "last_error"
     private const val JSON_MINUTE = "minute"
     private const val JSON_PATH = "path"
+
+    private data class CachedSchedule(
+      val rawEntries: String,
+      val target: Int,
+      val schedule: StoredDailySchedule?,
+    )
+
+    @Volatile
+    private var cachedSchedule: CachedSchedule? = null
   }
 }

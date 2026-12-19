@@ -12,7 +12,11 @@ import kotlin.math.sqrt
  * Feeds the `u_tilt` uniform from the game rotation vector, or from the accelerometer when the device has no
  * game rotation vector. Events arrive on [handler], so every method and [tracker] belong to that thread.
  */
-internal class TiltSensor(context: Context, private val handler: Handler) : SensorEventListener {
+internal class TiltSensor(
+  context: Context,
+  private val handler: Handler,
+  private val samplingPeriodUs: Int = SAMPLING_PERIOD_US,
+) : SensorEventListener {
   private val manager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
   private val sensor = manager?.let(::tiltSensorOf)
   private val rotation = FloatArray(9)
@@ -28,7 +32,13 @@ internal class TiltSensor(context: Context, private val handler: Handler) : Sens
     val currentSensor = sensor ?: return
     if (active) {
       tracker.reset()
-      registered = currentManager.registerListener(this, currentSensor, SAMPLING_PERIOD_US, handler)
+      registered = currentManager.registerListener(
+        this,
+        currentSensor,
+        samplingPeriodUs,
+        samplingPeriodUs,
+        handler,
+      )
     } else {
       currentManager.unregisterListener(this)
       registered = false

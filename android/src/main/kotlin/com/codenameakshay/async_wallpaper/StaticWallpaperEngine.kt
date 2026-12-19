@@ -6,8 +6,14 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Rect
+import android.media.ExifInterface
 import android.net.Uri
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
 import kotlin.concurrent.withLock
 
 /**
@@ -193,18 +199,176 @@ class StaticWallpaperEngine(
       )
     }
 
+    val (targetWidth, targetHeight) = BitmapTransformer.wallpaperCanvasSize(appContext)
+    val sourceFingerprint = resolveInitialFingerprint(request.source)
+    var preparedKey = sourceFingerprint?.let {
+      "$it|${targetWidth}x${targetHeight}|${request.scaleMode.name}"
+    }
+
+    // Fast Path 0: authoritative OS WallpaperManager.getWallpaperId short-circuit.
+    var homeAlreadyApplied = false
+    var lockAlreadyApplied = false
+    if (preparedKey != null) {
+      val manager by lazy(LazyThreadSafetyMode.NONE) { wallpaperManagerProvider() }
+      when (request.target) {
+        WallpaperTargetData.HOME -> {
+          if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_SYSTEM, preparedKey)) {
+            return OperationResultPolicy.applied(WallpaperTargetData.HOME)
+          }
+        }
+        WallpaperTargetData.LOCK -> {
+          if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_LOCK, preparedKey)) {
+            return OperationResultPolicy.applied(WallpaperTargetData.LOCK)
+          }
+        }
+        WallpaperTargetData.BOTH -> {
+          homeAlreadyApplied = WallpaperFastCache.isAlreadyApplied(
+            manager,
+            WallpaperManager.FLAG_SYSTEM,
+            preparedKey,
+          )
+          lockAlreadyApplied = WallpaperFastCache.isAlreadyApplied(
+            manager,
+            WallpaperManager.FLAG_LOCK,
+            preparedKey,
+          )
+          if (homeAlreadyApplied && lockAlreadyApplied) {
+            return OperationResultPolicy.applied(WallpaperTargetData.BOTH)
+          }
+        }
+      }
+    }
+
+    // Fast Path 1: reuse pre-encoded display-sized stream from memory cache.
+    if (preparedKey != null) {
+      val cachedBytes = WallpaperFastCache.getPreparedStream(preparedKey)
+      if (cachedBytes != null) {
+        return applyPreparedStream(
+          target = request.target,
+          encodedBytes = cachedBytes,
+          length = cachedBytes.size,
+          targetWidth = targetWidth,
+          targetHeight = targetHeight,
+          preparedKey = preparedKey,
+          homeAlreadyApplied = homeAlreadyApplied,
+          lockAlreadyApplied = lockAlreadyApplied,
+        )
+      }
+    }
+
+    // Fast Path 2: zero-decode passthrough for upright exact-display-size JPEG/PNG files/bytes.
+    val passthroughBytes = tryExactMatchPassthrough(request.source, targetWidth, targetHeight)
+    if (passthroughBytes != null) {
+      if (preparedKey != null) {
+        WallpaperFastCache.putPreparedStream(preparedKey, passthroughBytes, appContext)
+      }
+      return applyPreparedStream(
+        target = request.target,
+        encodedBytes = passthroughBytes,
+        length = passthroughBytes.size,
+        targetWidth = targetWidth,
+        targetHeight = targetHeight,
+        preparedKey = preparedKey,
+        homeAlreadyApplied = homeAlreadyApplied,
+        lockAlreadyApplied = lockAlreadyApplied,
+      )
+    }
+
+    // Fast Path 3: target-aware decode + transform + encode once outside wallpaperMutationLock.
+    // Preserves lossless PNG encoding for PNG sources or bitmaps with alpha, and uses fast NEON
+    // JPEG Q95 encoding for opaque photographic sources (JPEG/WebP/HEIF).
     var sourceBitmap: Bitmap? = null
     var transformedBitmap: Bitmap? = null
     return try {
-      sourceBitmap = sourceLoader.load(request.source)
-      val (width, height) = BitmapTransformer.wallpaperCanvasSize(appContext)
+      val loaded = sourceLoader.loadWithMetadata(
+        source = request.source,
+        targetWidth = targetWidth,
+        targetHeight = targetHeight,
+        scaleMode = request.scaleMode,
+      )
+      sourceBitmap = loaded.bitmap
+      if (preparedKey == null && loaded.contentFingerprint != null) {
+        preparedKey = "${loaded.contentFingerprint}|${targetWidth}x${targetHeight}|${request.scaleMode.name}"
+        val manager = wallpaperManagerProvider()
+        when (request.target) {
+          WallpaperTargetData.HOME -> {
+            if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_SYSTEM, preparedKey)) {
+              sourceBitmap.recycleOwned()
+              sourceBitmap = null
+              return OperationResultPolicy.applied(WallpaperTargetData.HOME)
+            }
+          }
+          WallpaperTargetData.LOCK -> {
+            if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_LOCK, preparedKey)) {
+              sourceBitmap.recycleOwned()
+              sourceBitmap = null
+              return OperationResultPolicy.applied(WallpaperTargetData.LOCK)
+            }
+          }
+          WallpaperTargetData.BOTH -> {
+            homeAlreadyApplied = WallpaperFastCache.isAlreadyApplied(
+              manager,
+              WallpaperManager.FLAG_SYSTEM,
+              preparedKey,
+            )
+            lockAlreadyApplied = WallpaperFastCache.isAlreadyApplied(
+              manager,
+              WallpaperManager.FLAG_LOCK,
+              preparedKey,
+            )
+            if (homeAlreadyApplied && lockAlreadyApplied) {
+              sourceBitmap.recycleOwned()
+              sourceBitmap = null
+              return OperationResultPolicy.applied(WallpaperTargetData.BOTH)
+            }
+          }
+        }
+      }
       transformedBitmap = BitmapTransformer.transform(
         bitmap = sourceBitmap,
         mode = request.scaleMode,
-        targetWidth = width,
-        targetHeight = height,
+        targetWidth = targetWidth,
+        targetHeight = targetHeight,
       )
-      applyTransformedBitmap(request.target, transformedBitmap)
+      val useLosslessPng = loaded.sourceMimeType.equals(MIME_PNG, ignoreCase = true) ||
+        transformedBitmap.hasAlpha()
+      val compressFormat = if (useLosslessPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+      val compressQuality = if (useLosslessPng) 100 else JPEG_ENCODE_QUALITY
+      val encodedStream = DirectByteArrayOutputStream(ENCODED_STREAM_INITIAL_BYTES)
+      val compressed = transformedBitmap.compress(
+        compressFormat,
+        compressQuality,
+        encodedStream,
+      )
+      // Recycle bitmaps immediately before acquiring the mutation lock / invoking WallpaperManager IPC.
+      transformedBitmap.recycleOwned(except = sourceBitmap)
+      transformedBitmap = null
+      sourceBitmap.recycleOwned()
+      sourceBitmap = null
+
+      if (!compressed || encodedStream.size() == 0) {
+        throw IOException("Unable to encode the transformed wallpaper bitmap.")
+      }
+      val encodedBytes: ByteArray
+      val encodedLength: Int
+      if (preparedKey != null) {
+        encodedBytes = encodedStream.toExactByteArray()
+        encodedLength = encodedBytes.size
+        WallpaperFastCache.putPreparedStream(preparedKey, encodedBytes, appContext)
+      } else {
+        encodedBytes = encodedStream.rawBuffer()
+        encodedLength = encodedStream.size()
+      }
+      applyPreparedStream(
+        target = request.target,
+        encodedBytes = encodedBytes,
+        length = encodedLength,
+        targetWidth = targetWidth,
+        targetHeight = targetHeight,
+        preparedKey = preparedKey,
+        homeAlreadyApplied = homeAlreadyApplied,
+        lockAlreadyApplied = lockAlreadyApplied,
+      )
     } catch (error: WallpaperSourceException) {
       OperationResultPolicy.failed(
         request.target,
@@ -237,26 +401,202 @@ class StaticWallpaperEngine(
     }
   }
 
-  private fun applyTransformedBitmap(
-    target: WallpaperTargetData,
-    bitmap: Bitmap,
-  ): OperationResultData {
-    return when (target) {
-      WallpaperTargetData.HOME -> applyOne(target, bitmap, WallpaperManager.FLAG_SYSTEM)
-      WallpaperTargetData.LOCK -> applyOne(target, bitmap, WallpaperManager.FLAG_LOCK)
-      WallpaperTargetData.BOTH -> applyBoth(bitmap)
+  private fun resolveInitialFingerprint(source: WallpaperSourceData): String? {
+    if (source.kind == WallpaperSourceKindData.URL) {
+      val rawUrl = source.url?.takeIf { it.isNotBlank() } ?: return null
+      val normalizedUrl = try {
+        HttpsSourceUrlParser.parse(rawUrl, allowUserInfo = false).toString()
+      } catch (_: Exception) {
+        return null
+      }
+      val freshCached = WallpaperFastCache.getUrl(appContext, normalizedUrl) ?: return null
+      return WallpaperFastCache.bytesFingerprint(freshCached.bytes)
+    }
+    return WallpaperFastCache.sourceFingerprint(source)
+  }
+
+  private fun tryExactMatchPassthrough(
+    source: WallpaperSourceData,
+    targetWidth: Int,
+    targetHeight: Int,
+  ): ByteArray? {
+    if (targetWidth.toLong() * targetHeight.toLong() > sourceLoader.maxDecodedPixels) {
+      return null
+    }
+    return when (source.kind) {
+      WallpaperSourceKindData.FILE_PATH -> {
+        val path = source.filePath?.takeIf { it.isNotBlank() } ?: return null
+        val file = File(path)
+        if (!file.isFile || !file.canRead()) return null
+        val fileLength = file.length()
+        if (fileLength !in 1L..sourceLoader.maxEncodedBytes || fileLength > Int.MAX_VALUE) {
+          return null
+        }
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val bytes = try {
+          FileInputStream(file).use { fis ->
+            BitmapFactory.decodeFileDescriptor(fis.fd, null, opts)
+            if (
+              opts.outMimeType != MIME_JPEG ||
+              opts.outWidth != targetWidth ||
+              opts.outHeight != targetHeight
+            ) {
+              return null
+            }
+            fis.channel.position(0L)
+            val orientation = ExifInterface(fis.fd).getAttributeInt(
+              ExifInterface.TAG_ORIENTATION,
+              ExifInterface.ORIENTATION_NORMAL,
+            )
+            if (
+              orientation != ExifInterface.ORIENTATION_NORMAL &&
+              orientation != ExifInterface.ORIENTATION_UNDEFINED
+            ) {
+              return null
+            }
+            fis.channel.position(0L)
+            val result = ByteArray(fileLength.toInt())
+            var offset = 0
+            while (offset < result.size) {
+              val read = fis.read(result, offset, result.size - offset)
+              if (read < 0) break
+              offset += read
+            }
+            if (offset != result.size) return null
+            result
+          }
+        } catch (_: Exception) {
+          return null
+        }
+        if (!verifyJpegIntegrity(bytes)) {
+          return null
+        }
+        bytes
+      }
+      WallpaperSourceKindData.BYTES -> {
+        val bytes = source.bytes ?: return null
+        if (bytes.isEmpty() || bytes.size.toLong() > sourceLoader.maxEncodedBytes) {
+          return null
+        }
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        if (
+          opts.outMimeType != MIME_JPEG ||
+          opts.outWidth != targetWidth ||
+          opts.outHeight != targetHeight
+        ) {
+          return null
+        }
+        val orientation = try {
+          ByteArrayInputStream(bytes).use { input ->
+            ExifInterface(input).getAttributeInt(
+              ExifInterface.TAG_ORIENTATION,
+              ExifInterface.ORIENTATION_NORMAL,
+            )
+          }
+        } catch (_: Exception) {
+          return null
+        }
+        if (
+          orientation != ExifInterface.ORIENTATION_NORMAL &&
+          orientation != ExifInterface.ORIENTATION_UNDEFINED
+        ) {
+          return null
+        }
+        if (!verifyJpegIntegrity(bytes)) {
+          return null
+        }
+        bytes.copyOf()
+      }
+      else -> null
     }
   }
 
-  private fun applyOne(
+  private fun verifyJpegIntegrity(bytes: ByteArray): Boolean {
+    if (bytes.size < 4) return false
+    if (bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte()) return false
+    val scanStart = (bytes.size - JPEG_EOI_TAIL_SCAN_BYTES).coerceAtLeast(2)
+    var index = bytes.size - 2
+    while (index >= scanStart) {
+      if (bytes[index] == 0xFF.toByte() && bytes[index + 1] == 0xD9.toByte()) {
+        return true
+      }
+      index--
+    }
+    val probeOpts = BitmapFactory.Options().apply {
+      inSampleSize = 8
+      inPreferredConfig = Bitmap.Config.RGB_565
+    }
+    val probe = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, probeOpts) ?: return false
+    probe.recycle()
+    return true
+  }
+
+  private fun applyPreparedStream(
     target: WallpaperTargetData,
-    bitmap: Bitmap,
+    encodedBytes: ByteArray,
+    length: Int,
+    targetWidth: Int,
+    targetHeight: Int,
+    preparedKey: String?,
+    homeAlreadyApplied: Boolean = false,
+    lockAlreadyApplied: Boolean = false,
+  ): OperationResultData {
+    val manager = wallpaperManagerProvider()
+    return when (target) {
+      WallpaperTargetData.HOME -> applyOneStream(
+        manager = manager,
+        target = target,
+        encodedBytes = encodedBytes,
+        length = length,
+        targetWidth = targetWidth,
+        targetHeight = targetHeight,
+        flag = WallpaperManager.FLAG_SYSTEM,
+        preparedKey = preparedKey,
+      )
+      WallpaperTargetData.LOCK -> applyOneStream(
+        manager = manager,
+        target = target,
+        encodedBytes = encodedBytes,
+        length = length,
+        targetWidth = targetWidth,
+        targetHeight = targetHeight,
+        flag = WallpaperManager.FLAG_LOCK,
+        preparedKey = preparedKey,
+      )
+      WallpaperTargetData.BOTH -> applyBothStream(
+        manager = manager,
+        encodedBytes = encodedBytes,
+        length = length,
+        targetWidth = targetWidth,
+        targetHeight = targetHeight,
+        preparedKey = preparedKey,
+        homeAlreadyApplied = homeAlreadyApplied,
+        lockAlreadyApplied = lockAlreadyApplied,
+      )
+    }
+  }
+
+  private fun applyOneStream(
+    manager: WallpaperManager,
+    target: WallpaperTargetData,
+    encodedBytes: ByteArray,
+    length: Int,
+    targetWidth: Int,
+    targetHeight: Int,
     flag: Int,
+    preparedKey: String?,
   ): OperationResultData {
     return try {
-      setBitmap(bitmap, flag)
+      val returnedId = wallpaperMutationLock.withLock {
+        setStreamLocked(manager, encodedBytes, length, targetWidth, targetHeight, flag)
+      }
+      recordAppliedFlag(manager, flag, returnedId, preparedKey)
       OperationResultPolicy.applied(target)
     } catch (error: Exception) {
+      if (error is SecurityException) {
+        AndroidCapabilities.invalidateSetWallpaperAllowed()
+      }
       OperationResultPolicy.failed(
         target,
         code = errorCodeForApply(error),
@@ -268,19 +608,97 @@ class StaticWallpaperEngine(
 
   /**
    * Android accepts a combined flag on supported devices. If that request fails, retry the two
-   * targets in this same serialized operation. The result retains any partial mutation instead of
-   * reporting a false all-or-nothing success.
+   * targets in this same serialized operation reusing the pre-encoded JPEG bytes. The result
+   * retains any partial mutation instead of reporting a false all-or-nothing success.
    */
-  private fun applyBoth(bitmap: Bitmap): OperationResultData {
+  private fun applyBothStream(
+    manager: WallpaperManager,
+    encodedBytes: ByteArray,
+    length: Int,
+    targetWidth: Int,
+    targetHeight: Int,
+    preparedKey: String?,
+    homeAlreadyApplied: Boolean,
+    lockAlreadyApplied: Boolean,
+  ): OperationResultData {
     // Hold the mutation lock across the combined attempt and the two-target fallback so another
     // engine or a rotation pass cannot land a write between the home and lock set.
     return wallpaperMutationLock.withLock {
+      if (homeAlreadyApplied && !lockAlreadyApplied) {
+        val lock = applyTargetStreamResultLocked(
+          manager = manager,
+          encodedBytes = encodedBytes,
+          length = length,
+          targetWidth = targetWidth,
+          targetHeight = targetHeight,
+          flag = WallpaperManager.FLAG_LOCK,
+          preparedKey = preparedKey,
+        )
+        return@withLock if (lock.status == TargetStatusData.APPLIED) {
+          OperationResultPolicy.applied(WallpaperTargetData.BOTH)
+        } else {
+          OperationResultPolicy.fromTargetResults(
+            requestedTarget = WallpaperTargetData.BOTH,
+            home = OperationResultPolicy.appliedTarget(),
+            lock = lock,
+            fallbackUsed = false,
+            fallbackStrategy = null,
+          )
+        }
+      }
+      if (!homeAlreadyApplied && lockAlreadyApplied) {
+        val home = applyTargetStreamResultLocked(
+          manager = manager,
+          encodedBytes = encodedBytes,
+          length = length,
+          targetWidth = targetWidth,
+          targetHeight = targetHeight,
+          flag = WallpaperManager.FLAG_SYSTEM,
+          preparedKey = preparedKey,
+        )
+        return@withLock if (home.status == TargetStatusData.APPLIED) {
+          OperationResultPolicy.applied(WallpaperTargetData.BOTH)
+        } else {
+          OperationResultPolicy.fromTargetResults(
+            requestedTarget = WallpaperTargetData.BOTH,
+            home = home,
+            lock = OperationResultPolicy.appliedTarget(),
+            fallbackUsed = false,
+            fallbackStrategy = null,
+          )
+        }
+      }
+
       try {
-        setBitmap(bitmap, WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK)
+        val combinedId = setStreamLocked(
+          manager = manager,
+          encodedBytes = encodedBytes,
+          length = length,
+          targetWidth = targetWidth,
+          targetHeight = targetHeight,
+          flag = WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK,
+        )
+        recordAppliedBoth(manager, combinedId, preparedKey)
         OperationResultPolicy.applied(WallpaperTargetData.BOTH)
       } catch (combinedError: Exception) {
-        val home = applyTargetResult(bitmap, WallpaperManager.FLAG_SYSTEM)
-        val lock = applyTargetResult(bitmap, WallpaperManager.FLAG_LOCK)
+        val home = applyTargetStreamResultLocked(
+          manager = manager,
+          encodedBytes = encodedBytes,
+          length = length,
+          targetWidth = targetWidth,
+          targetHeight = targetHeight,
+          flag = WallpaperManager.FLAG_SYSTEM,
+          preparedKey = preparedKey,
+        )
+        val lock = applyTargetStreamResultLocked(
+          manager = manager,
+          encodedBytes = encodedBytes,
+          length = length,
+          targetWidth = targetWidth,
+          targetHeight = targetHeight,
+          flag = WallpaperManager.FLAG_LOCK,
+          preparedKey = preparedKey,
+        )
         OperationResultPolicy.fromTargetResults(
           requestedTarget = WallpaperTargetData.BOTH,
           home = home,
@@ -293,9 +711,25 @@ class StaticWallpaperEngine(
     }
   }
 
-  private fun applyTargetResult(bitmap: Bitmap, flag: Int): TargetResultData {
+  private fun applyTargetStreamResultLocked(
+    manager: WallpaperManager,
+    encodedBytes: ByteArray,
+    length: Int,
+    targetWidth: Int,
+    targetHeight: Int,
+    flag: Int,
+    preparedKey: String?,
+  ): TargetResultData {
     return try {
-      setBitmap(bitmap, flag)
+      val returnedId = setStreamLocked(
+        manager = manager,
+        encodedBytes = encodedBytes,
+        length = length,
+        targetWidth = targetWidth,
+        targetHeight = targetHeight,
+        flag = flag,
+      )
+      recordAppliedFlag(manager, flag, returnedId, preparedKey)
       OperationResultPolicy.appliedTarget()
     } catch (error: Exception) {
       OperationResultPolicy.failedTarget(
@@ -306,14 +740,72 @@ class StaticWallpaperEngine(
     }
   }
 
-  private fun setBitmap(bitmap: Bitmap, flag: Int) {
-    wallpaperMutationLock.withLock {
-      wallpaperManagerProvider().setBitmap(
-        bitmap,
-        Rect(0, 0, bitmap.width, bitmap.height),
+  private fun setStreamLocked(
+    manager: WallpaperManager,
+    encodedBytes: ByteArray,
+    length: Int,
+    targetWidth: Int,
+    targetHeight: Int,
+    flag: Int,
+  ): Int {
+    // The stream is already cropped and sized to the exact display canvas (targetWidth x targetHeight).
+    // Passing null for visibleCropHint matches WallpaperRotationEngine and avoids forcing an extra
+    // explicit crop hint pass in WallpaperManagerService.
+    return ByteArrayInputStream(encodedBytes, 0, length).use { stream ->
+      manager.setStream(
+        stream,
+        null,
         true,
         flag,
       )
+    }
+  }
+
+  private fun recordAppliedFlag(
+    manager: WallpaperManager,
+    flag: Int,
+    returnedId: Int,
+    preparedKey: String?,
+  ) {
+    if (preparedKey == null) {
+      WallpaperFastCache.invalidateApplied(flag)
+      return
+    }
+    val effectiveId = returnedId.takeIf { it > 0 } ?: WallpaperFastCache.queryWallpaperId(manager, flag)
+    if (effectiveId > 0) {
+      WallpaperFastCache.recordApplied(flag, effectiveId, preparedKey)
+    } else {
+      WallpaperFastCache.invalidateApplied(flag)
+    }
+  }
+
+  private fun recordAppliedBoth(
+    manager: WallpaperManager,
+    returnedId: Int,
+    preparedKey: String?,
+  ) {
+    if (preparedKey == null) {
+      WallpaperFastCache.invalidateApplied(WallpaperManager.FLAG_SYSTEM)
+      WallpaperFastCache.invalidateApplied(WallpaperManager.FLAG_LOCK)
+      return
+    }
+    val homeId = WallpaperFastCache.queryWallpaperId(manager, WallpaperManager.FLAG_SYSTEM)
+      .takeIf { it > 0 } ?: returnedId
+    if (homeId > 0) {
+      WallpaperFastCache.recordApplied(WallpaperManager.FLAG_SYSTEM, homeId, preparedKey)
+    } else {
+      WallpaperFastCache.invalidateApplied(WallpaperManager.FLAG_SYSTEM)
+    }
+    val lockId = WallpaperFastCache.queryWallpaperId(manager, WallpaperManager.FLAG_LOCK)
+    if (lockId > 0) {
+      WallpaperFastCache.recordApplied(WallpaperManager.FLAG_LOCK, lockId, preparedKey)
+    } else if (homeId > 0) {
+      // On API 24–33 a combined FLAG_SYSTEM|FLAG_LOCK apply keeps the lock screen mirroring home
+      // (getWallpaperId(FLAG_LOCK) returns -1). Record that mirrored link so identical BOTH
+      // requests do not trigger a separate FLAG_LOCK setStream call.
+      WallpaperFastCache.recordAppliedLockMirrorsHome(homeId, preparedKey)
+    } else {
+      WallpaperFastCache.invalidateApplied(WallpaperManager.FLAG_LOCK)
     }
   }
 
@@ -371,6 +863,11 @@ class StaticWallpaperEngine(
     }
 
     private const val CONTENT_SCHEME = "content"
+    private const val MIME_JPEG = "image/jpeg"
+    private const val MIME_PNG = "image/png"
+    private const val JPEG_ENCODE_QUALITY = 95
+    private const val ENCODED_STREAM_INITIAL_BYTES = 256 * 1024
+    private const val JPEG_EOI_TAIL_SCAN_BYTES = 64
   }
 }
 

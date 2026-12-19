@@ -2,6 +2,7 @@ package com.codenameakshay.async_wallpaper
 
 import android.media.MediaMetadataRetriever
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.util.Locale
 
@@ -180,7 +181,9 @@ private class AndroidVideoMetadataRetriever : VideoMetadataRetriever {
   private val delegate = MediaMetadataRetriever()
 
   override fun setDataSource(path: String) {
-    delegate.setDataSource(path)
+    FileInputStream(path).use { input ->
+      delegate.setDataSource(input.fd)
+    }
   }
 
   override fun extractMetadata(keyCode: Int): String? = delegate.extractMetadata(keyCode)

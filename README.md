@@ -35,7 +35,7 @@ Flutter plugin to set wallpapers on Android and save them to Photos on iOS.
 
 ```yaml
 dependencies:
-  async_wallpaper: ^3.7.0
+  async_wallpaper: ^3.8.0
 ```
 
 ```dart

@@ -205,26 +205,25 @@ class StaticWallpaperEngine(
       "$it|${targetWidth}x${targetHeight}|${request.scaleMode.name}"
     }
 
-    // Fast Path 0: authoritative OS WallpaperManager.getWallpaperId short-circuit. BOTH returns
-    // early only when both screens match; applyBothScreens decides partial skips under the lock.
-    if (preparedKey != null) {
+    // Fast Path 0: authoritative OS WallpaperManager.getWallpaperId short-circuit. BOTH checks both
+    // screens under wallpaperMutationLock (skipping when busy); applyBothScreens decides partial
+    // skips under the lock.
+    val initialKey = preparedKey
+    if (initialKey != null) {
       val manager by lazy(LazyThreadSafetyMode.NONE) { wallpaperManagerProvider() }
       when (request.target) {
         WallpaperTargetData.HOME -> {
-          if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_SYSTEM, preparedKey)) {
+          if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_SYSTEM, initialKey)) {
             return OperationResultPolicy.applied(WallpaperTargetData.HOME)
           }
         }
         WallpaperTargetData.LOCK -> {
-          if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_LOCK, preparedKey)) {
+          if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_LOCK, initialKey)) {
             return OperationResultPolicy.applied(WallpaperTargetData.LOCK)
           }
         }
         WallpaperTargetData.BOTH -> {
-          if (
-            WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_SYSTEM, preparedKey) &&
-            WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_LOCK, preparedKey)
-          ) {
+          if (bothScreensAlreadyApplied { flag -> WallpaperFastCache.isAlreadyApplied(manager, flag, initialKey) }) {
             return OperationResultPolicy.applied(WallpaperTargetData.BOTH)
           }
         }
@@ -276,28 +275,26 @@ class StaticWallpaperEngine(
       )
       sourceBitmap = loaded.bitmap
       if (preparedKey == null && loaded.contentFingerprint != null) {
-        preparedKey = "${loaded.contentFingerprint}|${targetWidth}x${targetHeight}|${request.scaleMode.name}"
+        val loadedKey = "${loaded.contentFingerprint}|${targetWidth}x${targetHeight}|${request.scaleMode.name}"
+        preparedKey = loadedKey
         val manager = wallpaperManagerProvider()
         when (request.target) {
           WallpaperTargetData.HOME -> {
-            if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_SYSTEM, preparedKey)) {
+            if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_SYSTEM, loadedKey)) {
               sourceBitmap.recycleOwned()
               sourceBitmap = null
               return OperationResultPolicy.applied(WallpaperTargetData.HOME)
             }
           }
           WallpaperTargetData.LOCK -> {
-            if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_LOCK, preparedKey)) {
+            if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_LOCK, loadedKey)) {
               sourceBitmap.recycleOwned()
               sourceBitmap = null
               return OperationResultPolicy.applied(WallpaperTargetData.LOCK)
             }
           }
           WallpaperTargetData.BOTH -> {
-            if (
-              WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_SYSTEM, preparedKey) &&
-              WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_LOCK, preparedKey)
-            ) {
+            if (bothScreensAlreadyApplied { flag -> WallpaperFastCache.isAlreadyApplied(manager, flag, loadedKey) }) {
               sourceBitmap.recycleOwned()
               sourceBitmap = null
               return OperationResultPolicy.applied(WallpaperTargetData.BOTH)
@@ -563,10 +560,10 @@ class StaticWallpaperEngine(
     preparedKey: String?,
   ): OperationResultData {
     return try {
-      val returnedId = wallpaperMutationLock.withLock {
-        setStreamLocked(manager, encodedBytes, length, targetWidth, targetHeight, flag)
-      }
-      recordAppliedFlag(manager, flag, returnedId, preparedKey)
+      applySingleScreen(
+        apply = { setStreamLocked(manager, encodedBytes, length, targetWidth, targetHeight, flag) },
+        recordApplied = { returnedId -> recordAppliedFlag(manager, flag, returnedId, preparedKey) },
+      )
       OperationResultPolicy.applied(target)
     } catch (error: Exception) {
       if (error is SecurityException) {
@@ -574,7 +571,7 @@ class StaticWallpaperEngine(
       }
       OperationResultPolicy.failed(
         target,
-        code = errorCodeForApply(error),
+        code = errorCodeForStaticApply(error),
         message = "Unable to apply the requested wallpaper target.",
         details = error.message,
       )
@@ -624,8 +621,8 @@ class StaticWallpaperEngine(
     targetHeight: Int,
     flag: Int,
     preparedKey: String?,
-  ): TargetResultData {
-    return try {
+  ): TargetResultData = applyTargetStreamResult(
+    apply = {
       val returnedId = setStreamLocked(
         manager = manager,
         encodedBytes = encodedBytes,
@@ -635,15 +632,8 @@ class StaticWallpaperEngine(
         flag = flag,
       )
       recordAppliedFlag(manager, flag, returnedId, preparedKey)
-      OperationResultPolicy.appliedTarget()
-    } catch (error: Exception) {
-      OperationResultPolicy.failedTarget(
-        code = errorCodeForApply(error),
-        message = "Unable to apply the requested wallpaper target.",
-        details = error.message,
-      )
-    }
-  }
+    },
+  )
 
   private fun setStreamLocked(
     manager: WallpaperManager,
@@ -722,14 +712,6 @@ class StaticWallpaperEngine(
     )
   }
 
-  private fun errorCodeForApply(error: Exception): String {
-    return when (error) {
-      is SecurityException -> ERROR_PERMISSION_DENIED
-      is IllegalArgumentException -> ERROR_INVALID_REQUEST
-      else -> ERROR_WALLPAPER_APPLY_FAILED
-    }
-  }
-
   private fun Bitmap?.recycleOwned(except: Bitmap? = null) {
     if (this != null && this !== except && !isRecycled) {
       recycle()
@@ -777,13 +759,74 @@ class StaticWallpaperEngine(
 }
 
 /**
+ * Returns true only when both screens match under [wallpaperMutationLock], preventing a
+ * multi-engine torn read across separate home and lock checks. Skips immediately when the lock
+ * is busy so callers do not stall decode/prepare behind an active write; [applyBothScreens]
+ * still rechecks both screens under the lock before writing.
+ */
+internal fun bothScreensAlreadyApplied(
+  isApplied: (flag: Int) -> Boolean,
+): Boolean {
+  if (!wallpaperMutationLock.tryLock()) {
+    return false
+  }
+  return try {
+    isApplied(WallpaperManager.FLAG_SYSTEM) && isApplied(WallpaperManager.FLAG_LOCK)
+  } finally {
+    wallpaperMutationLock.unlock()
+  }
+}
+
+/**
+ * Runs a single-screen write and its cache update under [wallpaperMutationLock] so a
+ * concurrent rotation cannot land between `setStream` and `queryWallpaperId` when the platform
+ * returns a non-positive ID.
+ */
+internal fun applySingleScreen(
+  apply: () -> Int,
+  recordApplied: (returnedId: Int) -> Unit,
+) {
+  wallpaperMutationLock.withLock {
+    val returnedId = apply()
+    recordApplied(returnedId)
+  }
+}
+
+internal fun errorCodeForStaticApply(error: Exception): String {
+  return when (error) {
+    is SecurityException -> StaticWallpaperEngine.ERROR_PERMISSION_DENIED
+    is IllegalArgumentException -> StaticWallpaperEngine.ERROR_INVALID_REQUEST
+    else -> StaticWallpaperEngine.ERROR_WALLPAPER_APPLY_FAILED
+  }
+}
+
+internal fun applyTargetStreamResult(
+  apply: () -> Unit,
+  onSecurityException: () -> Unit = AndroidCapabilities::invalidateSetWallpaperAllowed,
+): TargetResultData {
+  return try {
+    apply()
+    OperationResultPolicy.appliedTarget()
+  } catch (error: Exception) {
+    if (error is SecurityException) {
+      onSecurityException()
+    }
+    OperationResultPolicy.failedTarget(
+      code = errorCodeForStaticApply(error),
+      message = "Unable to apply the requested wallpaper target.",
+      details = error.message,
+    )
+  }
+}
+
+/**
  * Applies a BOTH request. Android accepts a combined flag on supported devices. If that request
  * fails, retry the two targets in this same serialized operation. The result retains any partial
  * mutation instead of reporting a false all-or-nothing success.
  *
  * [wallpaperMutationLock] is held across the combined attempt and the two-target fallback so
  * another engine or a rotation pass cannot land a write between the home and lock set. Which
- * screens already show the request is read under that lock too: a check made before it can be
+ * screens already show the request are read under that lock too: a check made before it can be
  * stale by the time the lock is taken, and skipping a screen on it would report a false success.
  */
 internal fun applyBothScreens(

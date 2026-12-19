@@ -1393,6 +1393,7 @@ internal object OpenGlWallpaperConfigurationStore {
       }
       configurationLock.withLock {
         val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+        val previousPreferences = preferences.all
         val editor = preferences.edit()
           .putString(KEY_SHADER, prepared.configuration.fragmentShader)
           .putInt(KEY_FRAME_RATE, prepared.configuration.frameRate)
@@ -1406,9 +1407,12 @@ internal object OpenGlWallpaperConfigurationStore {
             editor.putString("$KEY_TEXTURE_PATH_PREFIX$index", path)
           }
         }
-        // OpenGlLiveWallpaper runs in the same process, so apply() updates the in-memory map
-        // immediately for engine loads and cleanup while persisting asynchronously off the caller thread.
-        editor.apply()
+        // Durable commit is required before closePrepared deletes obsolete generation directories,
+        // so a crash or disk-full failure cannot leave persisted prefs pointing at deleted textures.
+        if (!editor.commit()) {
+          restoreConfigurationPreferences(preferences, previousPreferences)
+          throw IOException("Unable to persist the OpenGL wallpaper configuration.")
+        }
         prepared.activated = true
       }
     }

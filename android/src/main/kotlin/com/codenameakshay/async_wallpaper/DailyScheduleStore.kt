@@ -104,7 +104,7 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
   }
 
   fun clearLastAppliedIndex() {
-    prefs.edit().remove(KEY_LAST_APPLIED_INDEX).apply()
+    prefs.edit().remove(KEY_LAST_APPLIED_INDEX).commit()
   }
 
   fun snapshot() = DailyScheduleSnapshot(prefs.all)
@@ -136,14 +136,14 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
     runCatching { prefs.getLong(KEY_NEXT_SWITCH_EPOCH_MS, 0L) }.getOrDefault(0L)
 
   fun setNextSwitchEpochMs(epochMs: Long) {
-    prefs.edit().putLong(KEY_NEXT_SWITCH_EPOCH_MS, epochMs).apply()
+    prefs.edit().putLong(KEY_NEXT_SWITCH_EPOCH_MS, epochMs).commit()
   }
 
   fun getLastError(): String? =
     runCatching { prefs.getString(KEY_LAST_ERROR, null) }.getOrNull()
 
   fun setLastError(error: String?) {
-    prefs.edit().putString(KEY_LAST_ERROR, error).apply()
+    prefs.edit().putString(KEY_LAST_ERROR, error).commit()
   }
 
   companion object {

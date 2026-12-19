@@ -814,7 +814,8 @@ class AsyncWallpaperBenchmarkTest {
           }
           val (mime, body) = entry
           val connHeader = if (closeRequested) "close" else "keep-alive"
-          val headers = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${body.size}\r\nConnection: $connHeader\r\n\r\n"
+          val cacheHeader = if (path.startsWith("/url-apply-")) "Cache-Control: public, max-age=60\r\n" else ""
+          val headers = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${body.size}\r\n${cacheHeader}Connection: $connHeader\r\n\r\n"
           try {
             output.write(headers.toByteArray(Charsets.US_ASCII))
             output.write(body)

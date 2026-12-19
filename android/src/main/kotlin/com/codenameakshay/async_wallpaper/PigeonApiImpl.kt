@@ -27,6 +27,7 @@ import java.io.OutputStream
 import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 internal fun liveWallpaperScreensSnapshot(
   perScreen: Boolean,
@@ -1069,7 +1070,7 @@ class PigeonApiImpl(
     val values = ContentValues().apply {
       put(
         MediaStore.Images.Media.DISPLAY_NAME,
-        "wallpaper_${System.currentTimeMillis()}.${imageFormat.extension}",
+        "wallpaper_${System.currentTimeMillis()}_${downloadSequence.incrementAndGet()}.${imageFormat.extension}",
       )
       put(MediaStore.Images.Media.MIME_TYPE, imageFormat.mimeType)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1301,6 +1302,7 @@ class PigeonApiImpl(
     private const val DOWNLOAD_HEADER_SNIFF_BYTES = 64 * 1024
     private const val DOWNLOAD_COPY_BUFFER_BYTES = 128 * 1024
     private const val MAIN_THREAD_WAIT_MILLIS = 10_000L
+    private val downloadSequence = AtomicLong(0L)
 
     private val EMPTY_LIVE_WALLPAPER_SCREENS = LiveWallpaperScreensData(
       perScreen = false,

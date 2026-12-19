@@ -353,7 +353,31 @@ internal class WallpaperRotationEngine(
               return@Callable false
             }
             val targetFile = File(stagingDir, fileName)
-            val dedupKey = "${type.name}:$trimmed"
+            // Only deduplicate identical local FILE sources before loading. Repeated URL sources
+            // (e.g. random image endpoints like picsum.photos) must fetch independently per slot.
+            val dedupKey = if (type == RotationSourceTypeData.FILE) {
+              val sourceFile = File(trimmed)
+              if (sourceFile.isFile) {
+                "FILE:${sourceFile.absolutePath}:${sourceFile.length()}:${sourceFile.lastModified()}"
+              } else {
+                null
+              }
+            } else {
+              null
+            }
+            if (dedupKey == null) {
+              val ok = if (failFast && failed.get()) {
+                false
+              } else {
+                cacheSingleSource(type, trimmed, targetFile, canvasW, canvasH, failFast, failed)
+              }
+              if (ok) {
+                results[index] = fileName
+                return@Callable true
+              }
+              if (failFast) failed.set(true)
+              return@Callable false
+            }
             val promise = CompletableFuture<File?>()
             val existing = inFlight.putIfAbsent(dedupKey, promise)
             if (existing == null) {

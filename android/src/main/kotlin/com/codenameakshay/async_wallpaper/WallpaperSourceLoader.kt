@@ -72,6 +72,12 @@ class WallpaperSourceLoader(
   internal val maxDecodedPixels: Long
     get() = limits.maxDecodedPixels
 
+  internal data class LoadedImage(
+    val bitmap: Bitmap,
+    val sourceMimeType: String? = null,
+    val contentFingerprint: String? = null,
+  )
+
   /**
    * Decodes [source] with a bounded sample size and applies supported EXIF orientation values.
    * The caller owns the returned bitmap and must recycle it when it is no longer needed.
@@ -89,7 +95,20 @@ class WallpaperSourceLoader(
     targetWidth: Int,
     targetHeight: Int,
     scaleMode: WallpaperScaleModeData? = null,
-  ): Bitmap {
+  ): Bitmap = loadWithMetadata(source, targetWidth, targetHeight, scaleMode).bitmap
+
+  /**
+   * Like [load], additionally returning the decoded source MIME type and (when loaded from an
+   * in-memory URL payload) a full SHA-256 content fingerprint so callers can preserve lossless
+   * PNG encoding and cache prepared streams by content digest instead of by bare URL.
+   */
+  @Throws(WallpaperSourceException::class)
+  internal fun loadWithMetadata(
+    source: WallpaperSourceData,
+    targetWidth: Int,
+    targetHeight: Int,
+    scaleMode: WallpaperScaleModeData? = null,
+  ): LoadedImage {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
       loadWithImageDecoder(source, targetWidth, targetHeight, scaleMode)
     } else {
@@ -103,7 +122,7 @@ class WallpaperSourceLoader(
     targetWidth: Int,
     targetHeight: Int,
     scaleMode: WallpaperScaleModeData?,
-  ): Bitmap {
+  ): LoadedImage {
     return when (source.kind ?: throw invalidSource("A wallpaper source kind is required.")) {
       WallpaperSourceKindData.FILE_PATH -> {
         val file = validateFile(requiredValue(source.filePath, "file path"))
@@ -132,21 +151,39 @@ class WallpaperSourceLoader(
           if (cached.bytes.size.toLong() <= limits.maxEncodedBytes &&
             (cached.contentType == null || isImageContentType(cached.contentType))
           ) {
-            return decodeWithImageDecoder(
+            val decoded = decodeWithImageDecoder(
               ImageDecoder.createSource(ByteBuffer.wrap(cached.bytes)),
               targetWidth,
               targetHeight,
               scaleMode,
             )
+            return decoded.copy(
+              contentFingerprint = WallpaperFastCache.bytesFingerprint(cached.bytes),
+            )
           }
         }
-        when (val payload = fetchNetworkPayload(uri, cacheKey)) {
-          is NetworkPayload.InMemory -> decodeWithImageDecoder(
-            ImageDecoder.createSource(ByteBuffer.wrap(payload.bytes)),
-            targetWidth,
-            targetHeight,
-            scaleMode,
-          )
+        when (val payload = fetchNetworkPayload(uri)) {
+          is NetworkPayload.InMemory -> {
+            val decoded = decodeWithImageDecoder(
+              ImageDecoder.createSource(ByteBuffer.wrap(payload.bytes)),
+              targetWidth,
+              targetHeight,
+              scaleMode,
+            )
+            // Cache ONLY after decode succeeds AND only when the server declared explicit freshness.
+            if (payload.expiresAtEpochMs > 0L) {
+              WallpaperFastCache.putUrl(
+                context = appContext,
+                url = cacheKey,
+                bytes = payload.bytes,
+                contentType = payload.contentType,
+                expiresAtEpochMs = payload.expiresAtEpochMs,
+              )
+            }
+            decoded.copy(
+              contentFingerprint = WallpaperFastCache.bytesFingerprint(payload.bytes),
+            )
+          }
           is NetworkPayload.TempFile -> try {
             decodeWithImageDecoder(
               ImageDecoder.createSource(payload.file),
@@ -202,7 +239,8 @@ class WallpaperSourceLoader(
     targetWidth: Int,
     targetHeight: Int,
     scaleMode: WallpaperScaleModeData?,
-  ): Bitmap {
+  ): LoadedImage {
+    var detectedMimeType: String? = null
     val decoded = try {
       ImageDecoder.decodeBitmap(imageSource) { decoder, info, _ ->
         val srcWidth = info.size.width
@@ -220,6 +258,7 @@ class WallpaperSourceLoader(
             message = "The source does not contain an image MIME type.",
           )
         }
+        detectedMimeType = mimeType.takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         decoder.isMutableRequired = false
         configureImageDecoderTarget(decoder, srcWidth, srcHeight, targetWidth, targetHeight, scaleMode)
@@ -259,7 +298,7 @@ class WallpaperSourceLoader(
         message = "The decoded image exceeds the configured pixel limit.",
       )
     }
-    return decoded
+    return LoadedImage(bitmap = decoded, sourceMimeType = detectedMimeType)
   }
 
   @RequiresApi(Build.VERSION_CODES.P)
@@ -387,7 +426,7 @@ class WallpaperSourceLoader(
     targetWidth: Int,
     targetHeight: Int,
     scaleMode: WallpaperScaleModeData?,
-  ): Bitmap {
+  ): LoadedImage {
     return when (source.kind ?: throw invalidSource("A wallpaper source kind is required.")) {
       WallpaperSourceKindData.FILE_PATH -> {
         val file = validateFile(requiredValue(source.filePath, "file path"))
@@ -405,11 +444,28 @@ class WallpaperSourceLoader(
           if (cached.bytes.size.toLong() <= limits.maxEncodedBytes &&
             (cached.contentType == null || isImageContentType(cached.contentType))
           ) {
-            return decodeBytesLegacy(cached.bytes, targetWidth, targetHeight, scaleMode)
+            val decoded = decodeBytesLegacy(cached.bytes, targetWidth, targetHeight, scaleMode)
+            return decoded.copy(
+              contentFingerprint = WallpaperFastCache.bytesFingerprint(cached.bytes),
+            )
           }
         }
-        when (val payload = fetchNetworkPayload(uri, cacheKey)) {
-          is NetworkPayload.InMemory -> decodeBytesLegacy(payload.bytes, targetWidth, targetHeight, scaleMode)
+        when (val payload = fetchNetworkPayload(uri)) {
+          is NetworkPayload.InMemory -> {
+            val decoded = decodeBytesLegacy(payload.bytes, targetWidth, targetHeight, scaleMode)
+            if (payload.expiresAtEpochMs > 0L) {
+              WallpaperFastCache.putUrl(
+                context = appContext,
+                url = cacheKey,
+                bytes = payload.bytes,
+                contentType = payload.contentType,
+                expiresAtEpochMs = payload.expiresAtEpochMs,
+              )
+            }
+            decoded.copy(
+              contentFingerprint = WallpaperFastCache.bytesFingerprint(payload.bytes),
+            )
+          }
           is NetworkPayload.TempFile -> try {
             decodeFileLegacy(payload.file, targetWidth, targetHeight, scaleMode)
           } finally {
@@ -434,7 +490,7 @@ class WallpaperSourceLoader(
     targetWidth: Int,
     targetHeight: Int,
     scaleMode: WallpaperScaleModeData?,
-  ): Bitmap {
+  ): LoadedImage {
     val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     try {
       FileInputStream(file).use { fis ->
@@ -483,7 +539,10 @@ class WallpaperSourceLoader(
       code = ERROR_INVALID_IMAGE,
       message = "The source could not be decoded as an image.",
     )
-    return finalizeLegacyBitmap(decoded, exifOrientation)
+    return LoadedImage(
+      bitmap = finalizeLegacyBitmap(decoded, exifOrientation),
+      sourceMimeType = boundsOptions.outMimeType?.lowercase(Locale.ROOT),
+    )
   }
 
   private fun decodeBytesLegacy(
@@ -491,7 +550,7 @@ class WallpaperSourceLoader(
     targetWidth: Int,
     targetHeight: Int,
     scaleMode: WallpaperScaleModeData?,
-  ): Bitmap {
+  ): LoadedImage {
     val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOptions)
     validateBoundsOptions(boundsOptions)
@@ -525,7 +584,10 @@ class WallpaperSourceLoader(
         code = ERROR_INVALID_IMAGE,
         message = "The source could not be decoded as an image.",
       )
-    return finalizeLegacyBitmap(decoded, exifOrientation)
+    return LoadedImage(
+      bitmap = finalizeLegacyBitmap(decoded, exifOrientation),
+      sourceMimeType = boundsOptions.outMimeType?.lowercase(Locale.ROOT),
+    )
   }
 
   private fun validateBoundsOptions(options: BitmapFactory.Options) {
@@ -743,7 +805,7 @@ class WallpaperSourceLoader(
     return normalized
   }
 
-  private fun fetchNetworkPayload(initialUri: URI, cacheKey: String): NetworkPayload {
+  private fun fetchNetworkPayload(initialUri: URI): NetworkPayload {
     var currentUri = initialUri
     var redirectCount = 0
     while (true) {
@@ -803,9 +865,22 @@ class WallpaperSourceLoader(
         }
 
         val cacheControl = connection.getHeaderField(HTTP_CACHE_CONTROL_HEADER)
-        val canCache = status == HTTP_OK && !WallpaperFastCache.isNoStore(cacheControl)
+        val expiresHeader = connection.getHeaderField(HTTP_EXPIRES_HEADER)
+        val ageHeader = connection.getHeaderField(HTTP_AGE_HEADER)
+        // Only cache direct 200 responses with explicit HTTP freshness. Redirecting endpoints
+        // (such as random image services that 302 to a cacheable CDN asset) must never be cached
+        // under the initial URL.
+        val expiresAtEpochMs = if (status == HTTP_OK && redirectCount == 0) {
+          WallpaperFastCache.parseFreshnessExpiryEpochMs(
+            cacheControl = cacheControl,
+            expiresHeader = expiresHeader,
+            ageHeader = ageHeader,
+          )
+        } else {
+          0L
+        }
         val stream = bounded(DisconnectingInputStream(connection.inputStream, connection))
-        return readNetworkStream(stream, contentLength, cacheKey, contentType, cacheControl, canCache)
+        return readNetworkStream(stream, contentLength, contentType, expiresAtEpochMs)
       } catch (error: WallpaperSourceException) {
         throw error
       } catch (error: IOException) {
@@ -821,10 +896,8 @@ class WallpaperSourceLoader(
   private fun readNetworkStream(
     input: InputStream,
     contentLength: Long,
-    cacheKey: String,
     contentType: String?,
-    cacheControl: String?,
-    canCache: Boolean,
+    expiresAtEpochMs: Long,
   ): NetworkPayload {
     var spillFile: File? = null
     try {
@@ -878,16 +951,11 @@ class WallpaperSourceLoader(
           return NetworkPayload.TempFile(spilled)
         }
         val bytes = mem.toExactByteArray()
-        if (canCache && bytes.isNotEmpty()) {
-          WallpaperFastCache.putUrl(
-            context = appContext,
-            url = cacheKey,
-            bytes = bytes,
-            contentType = contentType,
-            cacheControl = cacheControl,
-          )
-        }
-        return NetworkPayload.InMemory(bytes)
+        return NetworkPayload.InMemory(
+          bytes = bytes,
+          contentType = contentType,
+          expiresAtEpochMs = expiresAtEpochMs,
+        )
       }
     } catch (error: Throwable) {
       spillFile?.delete()
@@ -955,7 +1023,12 @@ class WallpaperSourceLoader(
   }
 
   private sealed interface NetworkPayload {
-    class InMemory(val bytes: ByteArray) : NetworkPayload
+    class InMemory(
+      val bytes: ByteArray,
+      val contentType: String?,
+      val expiresAtEpochMs: Long,
+    ) : NetworkPayload
+
     class TempFile(val file: File) : NetworkPayload
   }
 
@@ -1023,6 +1096,8 @@ class WallpaperSourceLoader(
     private const val IMAGE_ACCEPT_HEADER = "image/*"
     private const val HTTP_LOCATION_HEADER = "Location"
     private const val HTTP_CACHE_CONTROL_HEADER = "Cache-Control"
+    private const val HTTP_EXPIRES_HEADER = "Expires"
+    private const val HTTP_AGE_HEADER = "Age"
     private const val HTTP_OK = 200
     private const val HTTP_SUCCESS_START = 200
     private const val HTTP_SUCCESS_END = 299

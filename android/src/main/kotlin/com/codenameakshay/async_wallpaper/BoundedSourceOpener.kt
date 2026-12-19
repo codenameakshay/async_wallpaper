@@ -6,11 +6,9 @@ import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileInputStream
-import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URI
-import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 
 /** Stable failures for non-image sources used by video and OpenGL preparation. */
@@ -125,17 +123,6 @@ class BoundedSourceOpener(
 
   private fun openHttps(value: String): OpenedSource {
     val initialUri = parseHttpsUri(value)
-    val cacheKey = initialUri.toString()
-    WallpaperFastCache.getUrl(appContext, cacheKey)?.let { cached ->
-      if (cached.bytes.size.toLong() > maxBytes) {
-        throw tooLarge()
-      }
-      return OpenedSource(
-        input = bounded(ByteArrayInputStream(cached.bytes)),
-        contentType = cached.contentType,
-        contentLength = cached.bytes.size.toLong(),
-      )
-    }
 
     var currentUri = initialUri
     var redirects = 0
@@ -176,29 +163,11 @@ class BoundedSourceOpener(
           throw tooLarge()
         }
         val contentType = connection.contentType
-        val cacheControl = connection.getHeaderField(HTTP_CACHE_CONTROL_HEADER)
         val rawStream: InputStream = bounded(
           DisconnectingInputStream(connection.inputStream, connection),
         )
-        val shouldCache = status == HTTP_OK &&
-          isImageMimeType(contentType) &&
-          !WallpaperFastCache.isNoStore(cacheControl) &&
-          contentLength <= MAX_CACHEABLE_URL_BYTES
-        val finalStream = if (shouldCache) {
-          UrlCachingInputStream(
-            input = rawStream,
-            context = appContext,
-            cacheKey = cacheKey,
-            contentType = contentType,
-            cacheControl = cacheControl,
-            contentLengthHint = contentLength,
-            maxCacheBytes = MAX_CACHEABLE_URL_BYTES,
-          )
-        } else {
-          rawStream
-        }
         return OpenedSource(
-          input = finalStream,
+          input = rawStream,
           contentType = contentType,
           contentLength = contentLength,
         )
@@ -259,80 +228,6 @@ class BoundedSourceOpener(
     }
   }
 
-  private fun isImageMimeType(contentType: String?): Boolean {
-    val normalized = contentType
-      ?.substringBefore(';')
-      ?.trim()
-      ?.lowercase(Locale.ROOT)
-    return normalized?.startsWith("image/") == true
-  }
-
-  private class UrlCachingInputStream(
-    input: InputStream,
-    private val context: Context,
-    private val cacheKey: String,
-    private val contentType: String?,
-    private val cacheControl: String?,
-    contentLengthHint: Long,
-    private val maxCacheBytes: Int,
-  ) : FilterInputStream(input) {
-    private var buffer: DirectByteArrayOutputStream? = DirectByteArrayOutputStream(
-      if (contentLengthHint in 1L..maxCacheBytes) contentLengthHint.toInt() else DEFAULT_INITIAL_BUFFER_SIZE,
-    )
-    private var committed = false
-
-    override fun read(): Int {
-      val value = super.read()
-      val out = buffer
-      if (value < 0) {
-        commitIfReady()
-      } else if (out != null) {
-        if (out.size() + 1 > maxCacheBytes) {
-          buffer = null
-        } else {
-          out.write(value)
-        }
-      }
-      return value
-    }
-
-    override fun read(b: ByteArray, off: Int, len: Int): Int {
-      val count = super.read(b, off, len)
-      val out = buffer
-      if (count < 0) {
-        commitIfReady()
-      } else if (count > 0 && out != null) {
-        if (out.size() + count > maxCacheBytes) {
-          buffer = null
-        } else {
-          out.write(b, off, count)
-        }
-      }
-      return count
-    }
-
-    override fun skip(n: Long): Long {
-      buffer = null
-      return super.skip(n)
-    }
-
-    private fun commitIfReady() {
-      if (committed) return
-      committed = true
-      val out = buffer ?: return
-      buffer = null
-      if (out.size() > 0) {
-        WallpaperFastCache.putUrl(
-          context = context,
-          url = cacheKey,
-          bytes = out.toExactByteArray(),
-          contentType = contentType,
-          cacheControl = cacheControl,
-        )
-      }
-    }
-  }
-
   companion object {
     const val ERROR_INVALID_SOURCE = "invalid-source"
     const val ERROR_INVALID_URL = "invalid-url"
@@ -347,15 +242,12 @@ class BoundedSourceOpener(
     private const val CONTENT_SCHEME = "content"
     private const val HTTP_GET = "GET"
     private const val HTTP_LOCATION_HEADER = "Location"
-    private const val HTTP_CACHE_CONTROL_HEADER = "Cache-Control"
-    private const val HTTP_OK = 200
     private const val HTTP_SUCCESS_START = 200
     private const val HTTP_SUCCESS_END = 299
     private const val HTTP_REDIRECT_START = 300
     private const val HTTP_REDIRECT_END = 399
     private const val BUFFER_SIZE = 128 * 1024
     private const val DEFAULT_INITIAL_BUFFER_SIZE = 64 * 1024
-    private const val MAX_CACHEABLE_URL_BYTES = 12 * 1024 * 1024
   }
 
   internal class OpenedSource(

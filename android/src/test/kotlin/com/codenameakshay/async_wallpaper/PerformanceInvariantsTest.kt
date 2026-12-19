@@ -43,16 +43,16 @@ class PerformanceInvariantsTest {
     assertTrue(DownloadImageFormat.isAcceptableHttpContentType(""))
     assertTrue(DownloadImageFormat.isAcceptableHttpContentType("image/jpeg"))
     assertTrue(DownloadImageFormat.isAcceptableHttpContentType("image/webp; charset=binary"))
-    assertTrue(DownloadImageFormat.isAcceptableHttpContentType("application/octet-stream"))
-    assertTrue(DownloadImageFormat.isAcceptableHttpContentType("binary/octet-stream"))
 
+    assertFalse(DownloadImageFormat.isAcceptableHttpContentType("application/octet-stream"))
+    assertFalse(DownloadImageFormat.isAcceptableHttpContentType("binary/octet-stream"))
     assertFalse(DownloadImageFormat.isAcceptableHttpContentType("text/html; charset=utf-8"))
     assertFalse(DownloadImageFormat.isAcceptableHttpContentType("application/json"))
     assertFalse(DownloadImageFormat.isAcceptableHttpContentType("video/mp4"))
   }
 
   @Test
-  fun `WallpaperFastCache prepared stream cache and DirectByteArrayOutputStream preserve exact bytes`() {
+  fun `WallpaperFastCache prepared stream cache, HTTP freshness, and full-buffer bytes fingerprinting`() {
     WallpaperFastCache.clearAll()
     val out = DirectByteArrayOutputStream(8)
     val payload = ByteArray(1024) { (it * 31).toByte() }
@@ -64,13 +64,63 @@ class PerformanceInvariantsTest {
     assertArrayEquals(payload, WallpaperFastCache.getPreparedStream("bench-key-1"))
     assertNull(WallpaperFastCache.getPreparedStream("bench-key-missing"))
 
+    // URL sources must NOT derive a fingerprint from the bare URL string.
+    assertNull(
+      WallpaperFastCache.sourceFingerprint(
+        WallpaperSourceData(kind = WallpaperSourceKindData.URL, url = "https://picsum.photos/1080/1920"),
+      ),
+    )
+
+    // Large BYTES payloads that differ only at one interior byte must not collide.
+    val largeA = ByteArray(512 * 1024) { (it and 0xFF).toByte() }
+    val largeB = largeA.copyOf()
+    largeB[100_000] = (largeB[100_000].toInt() xor 0xFF).toByte()
     val fpA = WallpaperFastCache.sourceFingerprint(
-      WallpaperSourceData(kind = WallpaperSourceKindData.BYTES, bytes = byteArrayOf(1, 2, 3, 4)),
+      WallpaperSourceData(kind = WallpaperSourceKindData.BYTES, bytes = largeA),
     )
     val fpB = WallpaperFastCache.sourceFingerprint(
-      WallpaperSourceData(kind = WallpaperSourceKindData.BYTES, bytes = byteArrayOf(1, 2, 3, 5)),
+      WallpaperSourceData(kind = WallpaperSourceKindData.BYTES, bytes = largeB),
     )
     assertNotEquals(fpA, fpB)
+
+    // HTTP freshness rules: only explicit max-age > 0 or future Expires may cache.
+    val nowMs = 1_750_000_000_000L
+    assertEquals(0L, WallpaperFastCache.parseFreshnessExpiryEpochMs(null, null, nowMs))
+    assertEquals(0L, WallpaperFastCache.parseFreshnessExpiryEpochMs("private, no-store, max-age=3600", null, nowMs))
+    assertEquals(0L, WallpaperFastCache.parseFreshnessExpiryEpochMs("public, no-cache, max-age=3600", null, nowMs))
+    assertEquals(0L, WallpaperFastCache.parseFreshnessExpiryEpochMs("public, max-age=0", null, nowMs))
+    assertEquals(
+      nowMs + 60_000L,
+      WallpaperFastCache.parseFreshnessExpiryEpochMs("public, max-age=60", null, nowMs),
+    )
+    assertEquals(
+      nowMs + 10_000L,
+      WallpaperFastCache.parseFreshnessExpiryEpochMs("public, max-age=60", null, nowMs, ageHeader = "50"),
+    )
+    assertEquals(
+      0L,
+      WallpaperFastCache.parseFreshnessExpiryEpochMs("public, max-age=60", null, nowMs, ageHeader = "60"),
+    )
+    assertTrue(
+      WallpaperFastCache.parseFreshnessExpiryEpochMs(null, "Tue, 15 Jun 2027 12:00:00 GMT", nowMs) > nowMs,
+    )
+    assertEquals(
+      0L,
+      WallpaperFastCache.parseFreshnessExpiryEpochMs(null, "Tue, 15 Jun 2020 12:00:00 GMT", nowMs),
+    )
+
+    // URL cache respects expiry and evicts expired entries.
+    val url = "https://cdn.example.com/fresh.jpg"
+    WallpaperFastCache.putUrl(null, url, payload, "image/jpeg", nowMs + 5_000L, nowMs)
+    assertArrayEquals(payload, WallpaperFastCache.getUrl(url, nowMs + 1_000L)?.bytes)
+    assertNull(WallpaperFastCache.getUrl(url, nowMs + 5_000L))
+
+    // Memory eviction clears both RAM caches.
+    WallpaperFastCache.putUrl(null, url, payload, "image/jpeg", nowMs + 60_000L, nowMs)
+    WallpaperFastCache.putPreparedStream("bench-key-2", payload)
+    WallpaperFastCache.evictMemoryCaches()
+    assertNull(WallpaperFastCache.getUrl(url, nowMs + 1_000L))
+    assertNull(WallpaperFastCache.getPreparedStream("bench-key-2"))
 
     assertTrue(WallpaperFastCache.isNoStore("private, no-store, max-age=0"))
     assertFalse(WallpaperFastCache.isNoStore("public, max-age=3600"))

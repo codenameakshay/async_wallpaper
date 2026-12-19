@@ -15,15 +15,13 @@ internal object DownloadImageFormat {
   data class Selection(val mimeType: String, val extension: String)
 
   /**
-   * Pre-download header gate: returns `true` for missing/blank headers, `image/` MIME types, and
-   * generic octet-stream responses (whose real image format can be sniffed after download), and
-   * `false` for explicit non-image types such as `text/html`, `application/json`, or `video/`.
+   * Pre-download header gate: returns `true` only for missing/blank headers or `image/` MIME types
+   * (matching [choose]), and `false` for explicit non-image types such as `text/html`,
+   * `application/json`, `application/octet-stream`, or `video/`.
    */
   fun isAcceptableHttpContentType(httpContentType: String?): Boolean {
     val normalized = normalize(httpContentType) ?: return true
-    return normalized.startsWith("image/") ||
-      normalized == "application/octet-stream" ||
-      normalized == "binary/octet-stream"
+    return normalized.startsWith("image/")
   }
 
   fun choose(decodedMimeType: String?, httpContentType: String?): Selection? {

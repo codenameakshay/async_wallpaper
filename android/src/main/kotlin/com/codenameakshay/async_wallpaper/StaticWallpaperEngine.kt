@@ -200,8 +200,8 @@ class StaticWallpaperEngine(
     }
 
     val (targetWidth, targetHeight) = BitmapTransformer.wallpaperCanvasSize(appContext)
-    val sourceFingerprint = WallpaperFastCache.sourceFingerprint(request.source)
-    val preparedKey = sourceFingerprint?.let {
+    val sourceFingerprint = resolveInitialFingerprint(request.source)
+    var preparedKey = sourceFingerprint?.let {
       "$it|${targetWidth}x${targetHeight}|${request.scaleMode.name}"
     }
 
@@ -239,7 +239,7 @@ class StaticWallpaperEngine(
       }
     }
 
-    // Fast Path 1: reuse pre-encoded display-sized JPEG stream from memory cache.
+    // Fast Path 1: reuse pre-encoded display-sized stream from memory cache.
     if (preparedKey != null) {
       val cachedBytes = WallpaperFastCache.getPreparedStream(preparedKey)
       if (cachedBytes != null) {
@@ -256,11 +256,11 @@ class StaticWallpaperEngine(
       }
     }
 
-    // Fast Path 2: zero-decode passthrough for upright exact-display-size JPEG files/bytes.
+    // Fast Path 2: zero-decode passthrough for upright exact-display-size JPEG/PNG files/bytes.
     val passthroughBytes = tryExactMatchPassthrough(request.source, targetWidth, targetHeight)
     if (passthroughBytes != null) {
       if (preparedKey != null) {
-        WallpaperFastCache.putPreparedStream(preparedKey, passthroughBytes)
+        WallpaperFastCache.putPreparedStream(preparedKey, passthroughBytes, appContext)
       }
       return applyPreparedStream(
         target = request.target,
@@ -274,26 +274,70 @@ class StaticWallpaperEngine(
       )
     }
 
-    // Fast Path 3: target-aware decode + transform + encode JPEG Q95 once outside wallpaperMutationLock.
+    // Fast Path 3: target-aware decode + transform + encode once outside wallpaperMutationLock.
+    // Preserves lossless PNG encoding for PNG sources or bitmaps with alpha, and uses fast NEON
+    // JPEG Q95 encoding for opaque photographic sources (JPEG/WebP/HEIF).
     var sourceBitmap: Bitmap? = null
     var transformedBitmap: Bitmap? = null
     return try {
-      sourceBitmap = sourceLoader.load(
+      val loaded = sourceLoader.loadWithMetadata(
         source = request.source,
         targetWidth = targetWidth,
         targetHeight = targetHeight,
         scaleMode = request.scaleMode,
       )
+      sourceBitmap = loaded.bitmap
+      if (preparedKey == null && loaded.contentFingerprint != null) {
+        preparedKey = "${loaded.contentFingerprint}|${targetWidth}x${targetHeight}|${request.scaleMode.name}"
+        val manager = wallpaperManagerProvider()
+        when (request.target) {
+          WallpaperTargetData.HOME -> {
+            if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_SYSTEM, preparedKey)) {
+              sourceBitmap.recycleOwned()
+              sourceBitmap = null
+              return OperationResultPolicy.applied(WallpaperTargetData.HOME)
+            }
+          }
+          WallpaperTargetData.LOCK -> {
+            if (WallpaperFastCache.isAlreadyApplied(manager, WallpaperManager.FLAG_LOCK, preparedKey)) {
+              sourceBitmap.recycleOwned()
+              sourceBitmap = null
+              return OperationResultPolicy.applied(WallpaperTargetData.LOCK)
+            }
+          }
+          WallpaperTargetData.BOTH -> {
+            homeAlreadyApplied = WallpaperFastCache.isAlreadyApplied(
+              manager,
+              WallpaperManager.FLAG_SYSTEM,
+              preparedKey,
+            )
+            lockAlreadyApplied = WallpaperFastCache.isAlreadyApplied(
+              manager,
+              WallpaperManager.FLAG_LOCK,
+              preparedKey,
+            )
+            if (homeAlreadyApplied && lockAlreadyApplied) {
+              sourceBitmap.recycleOwned()
+              sourceBitmap = null
+              return OperationResultPolicy.applied(WallpaperTargetData.BOTH)
+            }
+          }
+        }
+      }
       transformedBitmap = BitmapTransformer.transform(
         bitmap = sourceBitmap,
         mode = request.scaleMode,
         targetWidth = targetWidth,
         targetHeight = targetHeight,
       )
+      val useLosslessPng = loaded.sourceMimeType.equals(MIME_PNG, ignoreCase = true) ||
+        transformedBitmap.hasAlpha()
+      val compressFormat = if (useLosslessPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+      val compressQuality = if (useLosslessPng) 100 else JPEG_ENCODE_QUALITY
       val encodedStream = DirectByteArrayOutputStream(ENCODED_STREAM_INITIAL_BYTES)
       val compressed = transformedBitmap.compress(
-        Bitmap.CompressFormat.JPEG,
-        JPEG_ENCODE_QUALITY,
+        compressFormat,
+        compressQuality,
         encodedStream,
       )
       // Recycle bitmaps immediately before acquiring the mutation lock / invoking WallpaperManager IPC.
@@ -310,7 +354,7 @@ class StaticWallpaperEngine(
       if (preparedKey != null) {
         encodedBytes = encodedStream.toExactByteArray()
         encodedLength = encodedBytes.size
-        WallpaperFastCache.putPreparedStream(preparedKey, encodedBytes)
+        WallpaperFastCache.putPreparedStream(preparedKey, encodedBytes, appContext)
       } else {
         encodedBytes = encodedStream.rawBuffer()
         encodedLength = encodedStream.size()
@@ -355,6 +399,20 @@ class StaticWallpaperEngine(
       transformedBitmap.recycleOwned(except = sourceBitmap)
       sourceBitmap.recycleOwned()
     }
+  }
+
+  private fun resolveInitialFingerprint(source: WallpaperSourceData): String? {
+    if (source.kind == WallpaperSourceKindData.URL) {
+      val rawUrl = source.url?.takeIf { it.isNotBlank() } ?: return null
+      val normalizedUrl = try {
+        HttpsSourceUrlParser.parse(rawUrl, allowUserInfo = false).toString()
+      } catch (_: Exception) {
+        return null
+      }
+      val freshCached = WallpaperFastCache.getUrl(appContext, normalizedUrl) ?: return null
+      return WallpaperFastCache.bytesFingerprint(freshCached.bytes)
+    }
+    return WallpaperFastCache.sourceFingerprint(source)
   }
 
   private fun tryExactMatchPassthrough(
@@ -741,6 +799,11 @@ class StaticWallpaperEngine(
     val lockId = WallpaperFastCache.queryWallpaperId(manager, WallpaperManager.FLAG_LOCK)
     if (lockId > 0) {
       WallpaperFastCache.recordApplied(WallpaperManager.FLAG_LOCK, lockId, preparedKey)
+    } else if (homeId > 0) {
+      // On API 24–33 a combined FLAG_SYSTEM|FLAG_LOCK apply keeps the lock screen mirroring home
+      // (getWallpaperId(FLAG_LOCK) returns -1). Record that mirrored link so identical BOTH
+      // requests do not trigger a separate FLAG_LOCK setStream call.
+      WallpaperFastCache.recordAppliedLockMirrorsHome(homeId, preparedKey)
     } else {
       WallpaperFastCache.invalidateApplied(WallpaperManager.FLAG_LOCK)
     }
@@ -801,6 +864,7 @@ class StaticWallpaperEngine(
 
     private const val CONTENT_SCHEME = "content"
     private const val MIME_JPEG = "image/jpeg"
+    private const val MIME_PNG = "image/png"
     private const val JPEG_ENCODE_QUALITY = 95
     private const val ENCODED_STREAM_INITIAL_BYTES = 256 * 1024
     private const val JPEG_EOI_TAIL_SCAN_BYTES = 64

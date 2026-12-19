@@ -55,8 +55,7 @@ internal object DailyScheduleMath {
     if (size < 2) return null
 
     val floorMin = Math.floorDiv(nowMs, MINUTE_MS) * MINUTE_MS
-    val usesDst = timeZone.useDaylightTime()
-    val offsetNow = if (usesDst) timeZone.getOffset(floorMin) else timeZone.rawOffset
+    val offsetNow = timeZone.getOffset(floorMin)
     val localNow = localMinuteOfDay(floorMin, offsetNow)
 
     // Single fused pass computes owner, smallest minute, and smallest minute strictly after localNow.
@@ -117,7 +116,7 @@ internal object DailyScheduleMath {
         }
         if (deltaMinutes in 1..MINUTES_PER_DAY) {
           val candidate = floorMin + deltaMinutes * MINUTE_MS
-          if (!usesDst || hasConstantDstOffset(timeZone, floorMin, candidate, offsetNow)) {
+          if (hasConstantOffset(timeZone, floorMin, candidate, offsetNow)) {
             return candidate
           }
         }
@@ -133,7 +132,7 @@ internal object DailyScheduleMath {
     return null
   }
 
-  private fun hasConstantDstOffset(
+  private fun hasConstantOffset(
     timeZone: TimeZone,
     startMs: Long,
     endMs: Long,

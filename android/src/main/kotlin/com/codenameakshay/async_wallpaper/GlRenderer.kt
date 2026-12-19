@@ -100,6 +100,12 @@ class GlRenderer(
   private var lastOffsetY = Float.NaN
   private var lastTiltX = Float.NaN
   private var lastTiltY = Float.NaN
+  /**
+   * Performance trade-off: `glGetError()` forces a synchronous CPU/GPU pipeline flush on mobile
+   * tile-based GPUs, so it is checked on the first draw after GL resource setup or viewport/surface
+   * changes rather than on every steady-state frame (EGL swap/context-loss errors are still checked
+   * every frame via `eglSwapBuffers`).
+   */
   private var verifyDrawErrors = true
   private var lastShaderLog: String? = null
 

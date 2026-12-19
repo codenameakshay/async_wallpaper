@@ -1,3 +1,26 @@
+## 3.8.0
+
+End-to-end performance release across Android, iOS, and Dart. The public Dart API is unchanged. See [doc/benchmarks.md](doc/benchmarks.md) for measured Android 15 emulator, Dart VM, and iOS results.
+
+### Android static wallpapers & downloads
+
+- **Target-aware decode and zero-copy transforms.** `WallpaperSourceLoader` decodes at the exact target display size (`ImageDecoder.setTargetSize` / `setCrop` on API 28+, target-aware `inSampleSize` on API 24–27), and `BitmapTransformer` returns identity opaque bitmaps directly without allocating a copy.
+- **Display-sized stream apply and passthrough.** `StaticWallpaperEngine` streams display-sized JPEG Q95 payloads via `WallpaperManager.setStream` for opaque non-PNG sources (preserving lossless PNG for PNG sources and bitmaps with alpha), passes through upright exact-size JPEGs without decoding, and keeps decode/transform/encode work outside `wallpaperMutationLock`.
+- **Content-addressed caches and idempotent re-apply.** `WallpaperFastCache` adds bounded memory-pressure-aware RAM caches (`ComponentCallbacks2`) and disk caching for direct HTTP 200 image responses with explicit HTTP freshness (`max-age` minus `Age`, or future `Expires`), keyed by full SHA-256 content digests, plus `WallpaperManager.getWallpaperId` short-circuiting for already-applied wallpapers (including API 24–33 mirrored lock screens).
+- **Direct MediaStore streaming downloads.** `downloadWallpaper` runs on a dedicated concurrent download executor, rejects non-image `Content-Type` headers early, disconnects aborted streams before close to avoid draining sockets, and streams directly into `IS_PENDING` MediaStore rows on Android 10+ with bounded header sniffing and monotonic filenames.
+
+### Android live wallpapers, rotation, schedules & bridge
+
+- **Video live wallpapers.** `VideoWallpaperRepository` validates metadata directly on source files, uses zero-copy hard links (`Os.link`) and `FileChannel.transferTo`, skips redundant copies via inode/mtime/size fingerprints, and uses atomic `rename` during candidate promotion.
+- **OpenGL live wallpapers.** `ShaderProgramValidator` caches static shader validation results with precompiled regexes, `OpenGlShaderDriverCheck` reuses an idle-timed warm EGL/pbuffer worker thread and caches compiled shader verdicts, `OpenGlLiveWallpaper` content-addresses texture blobs with `Os.link` deduplication, and `GlRenderer` optimizes texture upload (`GLUtils.texImage2D`) and per-frame uniform submission.
+- **Rotation and daily schedules.** `WallpaperRotationEngine` prefetches sources in parallel with `FILE`-source deduplication and fail-fast cancellation for daily schedules, `DailyScheduleMath` computes next switches in O(1) for non-DST intervals, and status stores cache snapshots in memory.
+- **Non-blocking bridge and capability snapshots.** `PigeonApiImpl` runs read-only queries (`getCapabilities`, status queries) on a dedicated read pool instead of blocking behind mutating wallpaper operations, caches immutable device capabilities, and avoids unnecessary main-looper hops for replies.
+
+### iOS downloads & Dart bridge
+
+- **iOS download transport.** `WallpaperDownloadTransport` reuses a shared keep-alive `URLSession` multiplexer across downloads, streams directly via POSIX `write` with larger buffers, validates image completeness using 64px ImageIO thumbnails, and hands off files to Photos with `shouldMoveFile = true`.
+- **Dart fast paths.** Faster single-pass HTTPS URL validation and UTF-8 byte counting, zero-copy internal byte views for `WallpaperSource.bytes`, and cached platform checks.
+
 ## 3.7.0
 
 Android release with per-screen OpenGL live wallpapers and a daily wallpaper schedule. The Dart API gains fields and methods. Existing callers are unaffected.

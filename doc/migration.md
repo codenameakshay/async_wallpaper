@@ -1,5 +1,12 @@
 # Migration guide
 
+## From 3.7 to 3.8
+
+The public Dart API is unchanged. Update the version and check these behavior notes.
+
+- **Static wallpaper stream encoding.** Opaque non-PNG static wallpapers (such as JPEG, WebP, and HEIF photos) are encoded as display-sized JPEG Q95 streams instead of lossless PNG before calling `WallpaperManager.setStream`. PNG sources and bitmaps with alpha continue to encode as lossless PNG.
+- **HTTP freshness caching for URL wallpapers.** Direct HTTP 200 image responses that explicitly declare freshness (`Cache-Control: max-age > 0` or a future `Expires` header, without `no-store` or `no-cache`) are cached in memory and on disk until they expire. Redirecting endpoints and responses without freshness headers are never cached.
+
 ## From 3.6 to 3.7
 
 The public Dart API only gains fields and methods. Update the version and check these points.

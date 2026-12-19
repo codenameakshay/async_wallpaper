@@ -1,3 +1,8 @@
+## 3.8.1
+
+- Android static wallpaper applies now keep BOTH rechecks, BOTH early-return checks, and single-screen cache recording inside the wallpaper lock, so concurrent rotations or multi-engine writes cannot produce a false success.
+- Android BOTH applies now invalidate cached wallpaper-permission state after a `SecurityException`, matching single-screen applies.
+
 ## 3.8.0
 
 End-to-end performance release across Android, iOS, and Dart. The public Dart API is unchanged. See [doc/benchmarks.md](doc/benchmarks.md) for measured Android 15 emulator, Dart VM, and iOS results.

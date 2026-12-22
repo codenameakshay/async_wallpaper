@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:async_wallpaper/async_wallpaper.dart';
 import 'package:dynamic_color/dynamic_color.dart';
+// Material moves to material_ui in its own change, since that affects host apps.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 /// A 1×1 blue PNG used by the embedded-bytes and sample-file sources.

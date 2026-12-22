@@ -86,10 +86,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle 8.14 and its cache
+      - name: Set up Gradle 9.7.0 and its cache
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
-          gradle-version: '8.14'
+          gradle-version: '9.7.0'
 
       - name: Get root dependencies
         run: flutter pub get
@@ -112,7 +112,7 @@ jobs:
             printf 'flutter.sdk=%s\n' "$flutter_root"
           } > example/android/local.properties
           if [[ ! -x example/android/gradlew || ! -f example/android/gradle/wrapper/gradle-wrapper.jar ]]; then
-            gradle -p example/android wrapper --gradle-version 8.14
+            gradle -p example/android wrapper --gradle-version 9.7.0
           fi
 
       - name: Run Android unit tests, lint, and debug build

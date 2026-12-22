@@ -47,7 +47,8 @@ android {
     }
 }
 
-kotlin {
+// Set on the tasks: the `kotlin` extension has no `compilerOptions` on Kotlin 1.8, which Flutter 3.41 still allows.
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }

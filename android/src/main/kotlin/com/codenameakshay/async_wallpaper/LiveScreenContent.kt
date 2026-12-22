@@ -84,7 +84,7 @@ internal enum class LiveScreen(val flag: Int) {
   LOCK(2);
 
   companion object {
-    fun fromFlags(which: Int): Set<LiveScreen> = entries.filterTo(LinkedHashSet()) { which and it.flag != 0 }
+    fun fromFlags(which: Int): Set<LiveScreen> = values().filterTo(LinkedHashSet()) { which and it.flag != 0 }
   }
 }
 

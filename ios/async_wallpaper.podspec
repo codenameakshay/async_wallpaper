@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'async_wallpaper'
-  s.version          = '3.8.1'
+  s.version          = '3.8.2'
   s.summary          = 'Flutter wallpaper plugin with Android apply and cross-platform download support.'
   s.description      = <<-DESC
 A Flutter plugin for wallpaper operations. Android supports apply/live wallpaper flows,

@@ -1,3 +1,9 @@
+## 3.8.2
+
+- Android: the plugin compiles again in apps that use Kotlin 1.8.10 to 2.1. Since 3.2.0 its source needed Kotlin 2.2, although the package supports Flutter 3.41.4, which accepts Kotlin 1.8.10. CI now compiles the plugin on Kotlin 1.8.10. Behavior and the Dart API are unchanged.
+- Android: the build script sets the JVM target through `compilerOptions` instead of the deprecated `kotlinOptions`.
+- Development, CI, and the example app moved to Flutter 3.50.4. The package still supports Flutter 3.41.4 and later.
+
 ## 3.8.1
 
 - Android static wallpaper applies now keep BOTH rechecks, BOTH early-return checks, and single-screen cache recording inside the wallpaper lock, so concurrent rotations or multi-engine writes cannot produce a false success.

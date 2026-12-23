@@ -50,13 +50,13 @@ class GlRenderer(
   )
 
   sealed class Result {
-    data object Success : Result()
+    object Success : Result()
 
     /** EGL signalled that all resources must be recreated from a fresh context. */
-    data object ContextLost : Result()
+    object ContextLost : Result()
 
     /** The wallpaper surface went away; wait for a later surface-created callback. */
-    data object SurfaceLost : Result()
+    object SurfaceLost : Result()
 
     data class Failure(
       val code: String,

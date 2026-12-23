@@ -76,3 +76,6 @@ build/
 
 # FVM Version Cache
 .fvm/
+
+# Gradle cache of the minimum Kotlin build
+tool/min_kotlin_build/.gradle/

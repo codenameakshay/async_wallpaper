@@ -324,12 +324,12 @@ class VideoPlaybackStateMachine {
       return VideoPlaybackAction.NONE
     }
     isVisible = visible
-    return when (state) {
-      VideoPlaybackState.PAUSED if visible -> {
+    return when {
+      state == VideoPlaybackState.PAUSED && visible -> {
         state = VideoPlaybackState.PLAYING
         VideoPlaybackAction.START
       }
-      VideoPlaybackState.PLAYING if !visible -> {
+      state == VideoPlaybackState.PLAYING && !visible -> {
         state = VideoPlaybackState.PAUSED
         VideoPlaybackAction.PAUSE
       }

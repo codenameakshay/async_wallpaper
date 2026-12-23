@@ -78,7 +78,7 @@ object ShaderProgramValidator {
   }
 
   sealed class Result {
-    data object Valid : Result()
+    object Valid : Result()
 
     data class Invalid(val error: ValidationError) : Result()
 

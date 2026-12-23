@@ -168,7 +168,7 @@ class OpenGlWallpaperConfiguration(
 
 /** Result of validating and persisting a configuration before the service is launched. */
 sealed class OpenGlConfigurationResult {
-  data object Saved : OpenGlConfigurationResult()
+  object Saved : OpenGlConfigurationResult()
 
   data class Rejected(val error: ShaderProgramValidator.ValidationError) : OpenGlConfigurationResult()
 }
@@ -934,7 +934,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
     }
 
     private sealed class CachedDriverCheckResult {
-      data object Passed : CachedDriverCheckResult()
+      object Passed : CachedDriverCheckResult()
       data class Rejected(val error: ShaderProgramValidator.ValidationError) : CachedDriverCheckResult()
     }
 
@@ -1288,7 +1288,7 @@ internal object OpenGlWallpaperConfigurationStore {
 
   private fun screenRecords(preferences: android.content.SharedPreferences): Map<LiveScreen, LiveScreenRecord> {
     val values = preferences.all
-    return LiveScreen.entries.mapNotNull { screen ->
+    return LiveScreen.values().mapNotNull { screen ->
       val prefix = screenPrefix(screen)
       val wallpaperId = values["$prefix$KEY_SCREEN_WALLPAPER_ID"] as? Int ?: return@mapNotNull null
       val content = LiveScreenContent.fromEntries(
@@ -1304,8 +1304,8 @@ internal object OpenGlWallpaperConfigurationStore {
     preferences: android.content.SharedPreferences,
     rootDirectory: File,
   ): Set<File> {
-    val directories = HashSet<File>(LiveScreen.entries.size)
-    for (screen in LiveScreen.entries) {
+    val directories = HashSet<File>(LiveScreen.values().size)
+    for (screen in LiveScreen.values()) {
       val name = preferences.getString("${screenPrefix(screen)}$KEY_SCREEN_TEXTURE_DIRECTORY", null)
       if (name != null && LiveScreenContent.isGenerationDirectoryName(name)) {
         directories += File(rootDirectory, name)

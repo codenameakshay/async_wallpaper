@@ -84,3 +84,4 @@ tool/benchmarks/
 tool/ios_download_tests/benchmark.swift
 tool/ios_download_tests/run_benchmark.sh
 android/src/androidTest/
+tool/min_kotlin_build/

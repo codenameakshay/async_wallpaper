@@ -3,6 +3,8 @@ import 'dart:ui' as ui;
 
 import 'package:async_wallpaper/async_wallpaper.dart';
 import 'package:async_wallpaper_example/main.dart';
+// Material moves to material_ui in its own change, since that affects host apps.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 

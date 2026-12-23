@@ -1,0 +1,18 @@
+// Compiles the plugin the way the oldest supported host app would.
+// Kotlin 1.8.10 is the oldest version that Flutter 3.41.4, the package minimum, accepts.
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+plugins {
+    id "com.android.application" version "8.6.0" apply false
+    id "org.jetbrains.kotlin.android" version "1.8.10" apply false
+}
+
+rootProject.name = "min_kotlin_build"
+include ":async_wallpaper"
+project(":async_wallpaper").projectDir = file("../../android")

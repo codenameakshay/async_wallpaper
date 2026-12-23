@@ -1,0 +1,11 @@
+// The Flutter Gradle plugin adds the engine classes in a real app. This is the Flutter 3.41.4 engine.
+def flutterEngine = "e4b8dca3f1b4ede4c30371002441c88c12187ed6"
+
+subprojects {
+    repositories {
+        maven { url = "https://storage.googleapis.com/download.flutter.io" }
+    }
+    plugins.withId("com.android.library") {
+        dependencies.add("compileOnly", "io.flutter:flutter_embedding_debug:1.0.0-$flutterEngine")
+    }
+}

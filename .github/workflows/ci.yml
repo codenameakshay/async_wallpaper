@@ -119,6 +119,27 @@ jobs:
         working-directory: example/android
         run: ./gradlew --no-daemon test lint assembleDebug
 
+  android-min-kotlin:
+    name: Android compile on Kotlin 1.8.10
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.14 and its cache
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        with:
+          gradle-version: '8.14'
+
+      - name: Compile the plugin
+        run: gradle -p tool/min_kotlin_build :async_wallpaper:compileDebugKotlin
+
   ios:
     name: iOS simulator build
     runs-on: macos-15

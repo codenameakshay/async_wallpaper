@@ -23,6 +23,7 @@ object ShaderProgramValidator {
   const val MAX_UNIFORM_ARRAY_LENGTH = 16
   const val MAX_UNIFORM_COMPONENTS = 64L
   const val MAX_STATIC_LOOP_ITERATIONS = 128L
+  const val MAX_NESTED_LOOP_ITERATIONS = 1024L
 
   /** Stable transport-facing error identifiers. Do not change [wireCode] once released. */
   enum class ErrorCode(val wireCode: String) {
@@ -215,8 +216,8 @@ object ShaderProgramValidator {
         "while and do-while loops are not allowed in wallpaper shaders.",
       )
     }
-    if (scan.sawFor) {
-      validateLoops(uncommented)?.let { return Result.Invalid(it) }
+    if (scan.forTokenCount > 0) {
+      validateLoops(uncommented, scan.forTokenCount)?.let { return Result.Invalid(it) }
     }
     if (scan.sawUniform) {
       validateUniforms(uncommented, suppliedTextureCount)?.let { return Result.Invalid(it) }
@@ -227,7 +228,7 @@ object ShaderProgramValidator {
 
   private class SyntaxScanResult(
     val sawHash: Boolean,
-    val sawFor: Boolean,
+    val forTokenCount: Int,
     val sawUniform: Boolean,
     val forbiddenConstruct: Boolean,
     val unboundedLoop: Boolean,
@@ -236,7 +237,7 @@ object ShaderProgramValidator {
   private fun scanIdentifiersAndSyntax(source: String): SyntaxScanResult {
     val length = source.length
     var sawHash = false
-    var sawFor = false
+    var forTokenCount = 0
     var sawUniform = false
     var forbidden = false
     var unboundedLoop = false
@@ -329,7 +330,7 @@ object ShaderProgramValidator {
           if (matchesToken(source, start, tokenLen, "fwidth")) {
             forbidden = true
           } else if (matchesToken(source, start, tokenLen, "for")) {
-            sawFor = true
+            forTokenCount += 1
           }
         }
         'u' -> {
@@ -339,7 +340,7 @@ object ShaderProgramValidator {
         }
       }
     }
-    return SyntaxScanResult(sawHash, sawFor, sawUniform, forbidden, unboundedLoop)
+    return SyntaxScanResult(sawHash, forTokenCount, sawUniform, forbidden, unboundedLoop)
   }
 
   private fun isWordChar(ch: Char): Boolean {
@@ -514,8 +515,7 @@ object ShaderProgramValidator {
       if (matchesToken(body, start, tokenLen, "for") ||
         matchesToken(body, start, tokenLen, "while") ||
         matchesToken(body, start, tokenLen, "do") ||
-        matchesToken(body, start, tokenLen, "goto") ||
-        matchesToken(body, start, tokenLen, "discard")
+        matchesToken(body, start, tokenLen, "goto")
       ) {
         return true
       }
@@ -523,11 +523,13 @@ object ShaderProgramValidator {
     return false
   }
 
-  private fun validateLoops(source: String): ValidationError? {
+  private fun validateLoops(source: String, expectedForTokenCount: Int): ValidationError? {
     // Active enclosing loops (endIndexExclusive, cumulativeIterationProduct) for nested product bounds.
     val activeLoops = ArrayList<Pair<Int, Long>>()
+    var matchedForCount = 0
 
     FOR_LOOP_START.findAll(source).forEach { start ->
+      matchedForCount += 1
       val loopStartPos = start.range.first
       var pruneIdx = activeLoops.size - 1
       while (pruneIdx >= 0) {
@@ -578,10 +580,10 @@ object ShaderProgramValidator {
       }
       val enclosingProduct = if (activeLoops.isEmpty()) 1L else activeLoops[activeLoops.size - 1].second
       val combinedIterations = enclosingProduct * iterations
-      if (combinedIterations > MAX_STATIC_LOOP_ITERATIONS) {
+      if (combinedIterations > MAX_NESTED_LOOP_ITERATIONS) {
         return error(
           ErrorCode.SHADER_LOOP_LIMIT_EXCEEDED,
-          "Nested for loops may execute at most $MAX_STATIC_LOOP_ITERATIONS total iterations.",
+          "Nested for loops may execute at most $MAX_NESTED_LOOP_ITERATIONS total iterations.",
         )
       }
       if (iterations > 0L) {
@@ -607,6 +609,13 @@ object ShaderProgramValidator {
         }
         activeLoops.add(bodyRange.second to combinedIterations)
       }
+    }
+    // Reject any `for` keyword not directly followed by `(` (blocks `#define HDR ...; for HDR{}` and `L(for)`).
+    if (matchedForCount != expectedForTokenCount) {
+      return error(
+        ErrorCode.SHADER_DYNAMIC_LOOP,
+        "Every for keyword must be followed directly by a static loop header.",
+      )
     }
     return null
   }
@@ -658,10 +667,13 @@ object ShaderProgramValidator {
       if (tokenLen != nameLen || !source.regionMatches(tokenStart, counterName, 0, nameLen)) {
         continue
       }
-      // Check prefix ++ / -- immediately before tokenStart (skipping whitespace).
+      // Check previous non-whitespace char: skip field/swizzle accesses like `p.x = ...`.
       var prev = tokenStart - 1
       while (prev >= start && source[prev].isWhitespace()) {
         prev -= 1
+      }
+      if (prev >= start && source[prev] == '.') {
+        continue
       }
       if (prev >= start + 1 &&
         ((source[prev] == '+' && source[prev - 1] == '+') || (source[prev] == '-' && source[prev - 1] == '-'))

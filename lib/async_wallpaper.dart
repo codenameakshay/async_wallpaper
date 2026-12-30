@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 
 import 'package:async_wallpaper/pigeon_impl_api.dart';
@@ -213,14 +214,16 @@ class AsyncWallpaper {
     if (inFlight != null) {
       return inFlight;
     }
-    late final Future<MaterialYouSupport> future;
-    future = _fetchMaterialYouSupport(() => future);
+    final completer = Completer<MaterialYouSupport>();
+    final future = completer.future;
     _inFlightMaterialYouSupportFuture = future;
+    _fetchMaterialYouSupport(completer, future);
     return future;
   }
 
-  static Future<MaterialYouSupport> _fetchMaterialYouSupport(
-    Future<MaterialYouSupport> Function() self,
+  static Future<void> _fetchMaterialYouSupport(
+    Completer<MaterialYouSupport> completer,
+    Future<MaterialYouSupport> token,
   ) async {
     try {
       final data = await _api.checkMaterialYouSupport();
@@ -229,20 +232,22 @@ class AsyncWallpaper {
         androidVersion: data.androidVersion ?? 'Unknown',
         sdkInt: data.sdkInt ?? 0,
       );
-      if (identical(_inFlightMaterialYouSupportFuture, self())) {
+      if (identical(_inFlightMaterialYouSupportFuture, token)) {
         _cachedMaterialYouSupportFuture = Future<MaterialYouSupport>.value(
           result,
         );
       }
-      return result;
+      completer.complete(result);
     } catch (_) {
-      return const MaterialYouSupport(
-        isSupported: false,
-        androidVersion: 'Unknown',
-        sdkInt: 0,
+      completer.complete(
+        const MaterialYouSupport(
+          isSupported: false,
+          androidVersion: 'Unknown',
+          sdkInt: 0,
+        ),
       );
     } finally {
-      if (identical(_inFlightMaterialYouSupportFuture, self())) {
+      if (identical(_inFlightMaterialYouSupportFuture, token)) {
         _inFlightMaterialYouSupportFuture = null;
       }
     }

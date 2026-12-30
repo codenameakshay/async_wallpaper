@@ -652,14 +652,25 @@ class GlRenderer(
   }
 
   private fun trimProgramBinaryCache(cacheDir: File) {
-    val files = cacheDir.listFiles { file ->
-      file.isFile && !file.name.startsWith(".tmp-") && file.name.endsWith(".bin")
-    } ?: return
-    if (files.size <= MAX_PROGRAM_BINARY_CACHE_ENTRIES) return
-    files.sortBy { it.lastModified() }
-    val excess = files.size - MAX_PROGRAM_BINARY_CACHE_ENTRIES
+    val entries = cacheDir.listFiles() ?: return
+    val nowMs = System.currentTimeMillis()
+    val bins = ArrayList<File>(entries.size)
+    for (file in entries) {
+      if (!file.isFile) continue
+      val name = file.name
+      if (name.startsWith(".tmp-") || name.endsWith(".part")) {
+        if (nowMs - file.lastModified() > ABANDONED_TEMP_BINARY_AGE_MS) {
+          file.delete()
+        }
+      } else if (name.endsWith(".bin")) {
+        bins.add(file)
+      }
+    }
+    if (bins.size <= MAX_PROGRAM_BINARY_CACHE_ENTRIES) return
+    bins.sortBy { it.lastModified() }
+    val excess = bins.size - MAX_PROGRAM_BINARY_CACHE_ENTRIES
     for (i in 0 until excess) {
-      files[i].delete()
+      bins[i].delete()
     }
   }
 
@@ -1256,6 +1267,7 @@ class GlRenderer(
     private const val PROGRAM_BINARY_HEADER_BYTES = 16L
     private const val MAX_PROGRAM_BINARY_BYTES = 2L * 1024L * 1024L
     private const val MAX_PROGRAM_BINARY_CACHE_ENTRIES = 32
+    private const val ABANDONED_TEMP_BINARY_AGE_MS = 10L * 60_000L
     internal const val MAX_GL_LOG_CHARS = 1024
 
     private val HEX_CHARS = "0123456789abcdef".toCharArray()

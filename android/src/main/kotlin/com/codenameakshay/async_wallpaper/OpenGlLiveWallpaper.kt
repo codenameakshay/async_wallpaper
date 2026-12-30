@@ -1013,15 +1013,20 @@ class OpenGlLiveWallpaper : WallpaperService() {
     ): CachedDriverCheckResult? = runCatching {
       val prefs = driverCheckPrefs(appContext)
       val storedKey = prefs.getString(DRIVER_CHECK_FINGERPRINT_KEY, null) ?: return@runCatching null
-      // Match exact driver key (or prefix match before GPU signature is queried on cold start,
-      // while rejecting any Build.FINGERPRINT or updated GPU driver mismatch).
-      val keyMatches = storedKey == expectedDriverKey ||
-        (!expectedDriverKey.contains('|') && storedKey.startsWith("${Build.FINGERPRINT}|"))
-      if (!keyMatches) {
+      val exactMatch = storedKey == expectedDriverKey
+      val fpPrefix = "${Build.FINGERPRINT.orEmpty()}|"
+      val prefixMatch = !exactMatch && !expectedDriverKey.contains('|') && storedKey.startsWith(fpPrefix)
+      if (!exactMatch && !prefixMatch) {
         return@runCatching null
       }
       val raw = prefs.getString("$DRIVER_CHECK_ENTRY_PREFIX$shaderHash", null) ?: return@runCatching null
-      decodePersistedDriverCheck(raw)
+      val decoded = decodePersistedDriverCheck(raw) ?: return@runCatching null
+      // On cold start before the GPU signature is known, never serve a persisted Rejected entry
+      // from a prefix match so Play GPU driver updates re-verify previously rejected shaders.
+      if (prefixMatch && decoded is CachedDriverCheckResult.Rejected) {
+        return@runCatching null
+      }
+      decoded
     }.getOrNull()
 
     private fun persistDriverCheck(

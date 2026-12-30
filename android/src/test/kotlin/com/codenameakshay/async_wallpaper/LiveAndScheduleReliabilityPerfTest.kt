@@ -548,13 +548,13 @@ class LiveAndScheduleReliabilityPerfTest {
       (mutRes as ShaderProgramValidator.Result.Invalid).error.code,
     )
 
-    // Nested 16 x 16 = 256 > 128 must be rejected.
+    // Nested 33 x 33 = 1089 > 1024 must be rejected.
     val excessiveNested = """
       precision mediump float;
       void main() {
         float acc = 0.0;
-        for (int i = 0; i < 16; i++) {
-          for (int j = 0; j < 16; j++) {
+        for (int i = 0; i < 33; i++) {
+          for (int j = 0; j < 33; j++) {
             acc += 0.001;
           }
         }
@@ -568,7 +568,76 @@ class LiveAndScheduleReliabilityPerfTest {
       (nestedFail as ShaderProgramValidator.Result.Invalid).error.code,
     )
 
-    // Nested 8 x 8 = 64 <= 128 (with comparison `i == 2`, not assignment!) must be accepted.
+    // Nested 16 x 16 = 256 <= 1024 (common 2D blur kernel) must remain valid across upgrades.
+    val kernelNested = """
+      precision mediump float;
+      void main() {
+        float acc = 0.0;
+        for (int i = 0; i < 16; i++) {
+          for (int j = 0; j < 16; j++) {
+            acc += 0.001;
+          }
+        }
+        gl_FragColor = vec4(acc);
+      }
+    """.trimIndent()
+    assertTrue(ShaderProgramValidator.validate(kernelNested, emptyList(), 30L).isValid)
+
+    // Swizzle-named loop counters (e.g. `p.x = float(x)`) must NOT be treated as mutating counter `x`.
+    val swizzleCounter = """
+      precision mediump float;
+      void main() {
+        vec2 p = vec2(0.0);
+        for (int x = 0; x < 3; x++) {
+          p.x = float(x);
+          p.y = float(x);
+        }
+        gl_FragColor = vec4(p, 0.0, 1.0);
+      }
+    """.trimIndent()
+    assertTrue(ShaderProgramValidator.validate(swizzleCounter, emptyList(), 30L).isValid)
+
+    // `#define HDR (int i=0;;i++)` + `for HDR{}` and `#define L(x) x` + `L(for)` must BOTH be rejected.
+    val macroHeaderBypass = """
+      #define HDR (int i=0;;i++)
+      precision mediump float;
+      void main() {
+        for HDR { gl_FragColor = vec4(1.0); }
+      }
+    """.trimIndent()
+    val macroHeaderRes = ShaderProgramValidator.validate(macroHeaderBypass, emptyList(), 30L)
+    assertTrue(macroHeaderRes is ShaderProgramValidator.Result.Invalid)
+    assertEquals(
+      ShaderProgramValidator.ErrorCode.SHADER_DYNAMIC_LOOP,
+      (macroHeaderRes as ShaderProgramValidator.Result.Invalid).error.code,
+    )
+
+    val macroArgBypass = """
+      #define L(x) x
+      precision mediump float;
+      void main() {
+        L(for) (int i = 0; ; i++) { gl_FragColor = vec4(1.0); }
+      }
+    """.trimIndent()
+    val macroArgRes = ShaderProgramValidator.validate(macroArgBypass, emptyList(), 30L)
+    assertTrue(macroArgRes is ShaderProgramValidator.Result.Invalid)
+    assertEquals(
+      ShaderProgramValidator.ErrorCode.SHADER_DYNAMIC_LOOP,
+      (macroArgRes as ShaderProgramValidator.Result.Invalid).error.code,
+    )
+
+    // `#define KILL discard` is valid ES2 GLSL.
+    val defineDiscard = """
+      #define KILL discard
+      precision mediump float;
+      void main() {
+        if (false) KILL;
+        gl_FragColor = vec4(1.0);
+      }
+    """.trimIndent()
+    assertTrue(ShaderProgramValidator.validate(defineDiscard, emptyList(), 30L).isValid)
+
+    // Nested 8 x 8 = 64 <= 1024 (with comparison `i == 2`, not assignment!) must be accepted.
     val boundedNested = """
       precision mediump float;
       void main() {

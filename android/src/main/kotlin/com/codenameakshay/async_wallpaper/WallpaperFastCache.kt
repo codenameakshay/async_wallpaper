@@ -33,6 +33,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.Condition
+import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.CRC32
 
 /**
@@ -91,13 +93,22 @@ internal object WallpaperFastCache {
   )
 
   private class CoalescedSlot<T : Any> {
-    val lock = Object()
+    val lock = ReentrantLock()
+    val done: Condition = lock.newCondition()
     var waiters = 0
     var completed = false
     var value: T? = null
     var error: Throwable? = null
     var leaderInterrupted = false
   }
+
+  private data class UrlExpirySidecar(
+    val expiresAtEpochMs: Long,
+    val binPayloadCrc32: Long,
+    val file: File,
+    val observedLastModified: Long,
+    val observedLength: Long,
+  )
 
   private const val MAX_URL_MEMORY_CACHE_BYTES = 8 * 1024 * 1024
   private const val MAX_PREPARED_STREAM_CACHE_BYTES = 8 * 1024 * 1024
@@ -109,12 +120,13 @@ internal object WallpaperFastCache {
   private const val DISK_CACHE_DIR_NAME = "aw_url_cache"
   private const val PREPARED_DISK_CACHE_DIR_NAME = "aw_prepared_cache"
   private const val URL_DISK_MAGIC = 0x41575533 // "AWU3" (expiry + ct + etag + lm + fp + payload + crc32)
-  private const val URL_EXPIRY_SIDECAR_MAGIC = 0x45585031 // "EXP1" (8-byte expiry + 8-byte crc32)
+  private const val URL_EXPIRY_SIDECAR_MAGIC = 0x45585032 // "EXP2" (expiry + binPayloadCrc32 + sidecarCrc32)
   private const val PREPARED_DISK_MAGIC = 0x41575031 // "AWP1" (payload + crc32)
   private const val MAX_HEADER_FIELD_BYTES = 512
   private const val MAX_FRESHNESS_SECONDS = 30L * 24L * 60L * 60L // Cap cache entries at 30 days
   private const val MAX_FRESHNESS_MILLIS = MAX_FRESHNESS_SECONDS * 1_000L
   private const val LAZY_TOUCH_INTERVAL_MS = 60_000L
+  private const val ORPHAN_TMP_MAX_AGE_MS = 10L * 60L * 1_000L
   private const val MAX_VERIFIED_PASSTHROUGH_ENTRIES = 128
 
   private val dynamicRamBudgetBytes: Int = computeDynamicRamBudget(Runtime.getRuntime().maxMemory())
@@ -494,8 +506,9 @@ internal object WallpaperFastCache {
     val generation = diskGeneration.get()
     val validatorsUnchanged = cleanEtag == existing.etag && cleanLm == existing.lastModified
     if (validatorsUnchanged && clampedExpiry > nowMs) {
+      val payloadCrc = crc32Of(existing.bytes)
       diskWriterExecutor.execute {
-        writeUrlExpirySidecar(cacheDir, url, clampedExpiry, generation)
+        writeUrlExpirySidecar(cacheDir, url, clampedExpiry, payloadCrc, generation)
       }
     } else if (updated.bytes.size.toLong() <= URL_DISK_CACHE_BYTES) {
       diskWriterExecutor.execute {
@@ -636,13 +649,14 @@ internal object WallpaperFastCache {
       if (existing != null) {
         var joined = false
         var retryIndependently = false
-        synchronized(existing.lock) {
+        existing.lock.lock()
+        try {
           if (!existing.completed) {
             existing.waiters += 1
             joined = true
             while (!existing.completed) {
               try {
-                existing.lock.wait()
+                existing.done.await()
               } catch (interrupted: InterruptedException) {
                 if (!existing.completed) {
                   existing.waiters -= 1
@@ -668,6 +682,8 @@ internal object WallpaperFastCache {
               return existing.value as T
             }
           }
+        } finally {
+          existing.lock.unlock()
         }
         if (!joined || retryIndependently) {
           continue
@@ -676,19 +692,23 @@ internal object WallpaperFastCache {
 
       try {
         val result = fetch()
-        synchronized(mine.lock) {
+        mine.lock.lock()
+        try {
           inFlightUrlFetches.remove(key, mine)
           if (mine.waiters > 0 && onShare != null) {
             onShare(result, mine.waiters)
           }
           mine.value = result
           mine.completed = true
-          mine.lock.notifyAll()
+          mine.done.signalAll()
+        } finally {
+          mine.lock.unlock()
         }
         return result
       } catch (error: Throwable) {
         val isInterrupt = isInterruptCause(error) || Thread.currentThread().isInterrupted
-        synchronized(mine.lock) {
+        mine.lock.lock()
+        try {
           inFlightUrlFetches.remove(key, mine)
           if (isInterrupt) {
             mine.leaderInterrupted = true
@@ -696,7 +716,9 @@ internal object WallpaperFastCache {
             mine.error = error
           }
           mine.completed = true
-          mine.lock.notifyAll()
+          mine.done.signalAll()
+        } finally {
+          mine.lock.unlock()
         }
         throw error
       }
@@ -1071,7 +1093,7 @@ internal object WallpaperFastCache {
     if (!file.isFile) return null
     val observedMod = file.lastModified()
     val observedLen = file.length()
-    val sidecarExpiry = readUrlExpirySidecar(dir, keyHash)
+    val sidecar = readUrlExpirySidecar(dir, keyHash)
     return try {
       DataInputStream(FileInputStream(file).buffered(64 * 1024)).use { input ->
         val magic = input.readInt()
@@ -1079,7 +1101,7 @@ internal object WallpaperFastCache {
           deleteCacheFileSafely(file, observedMod, observedLen)
           return null
         }
-        val rawExpiry = maxOf(input.readLong(), sidecarExpiry)
+        val binExpiry = input.readLong()
         val contentType = readBoundedUtf8(input) ?: return deleteAndNullSafely(file, observedMod, observedLen)
         val etag = readBoundedUtf8(input) ?: return deleteAndNullSafely(file, observedMod, observedLen)
         val lastModified = readBoundedUtf8(input) ?: return deleteAndNullSafely(file, observedMod, observedLen)
@@ -1098,6 +1120,18 @@ internal object WallpaperFastCache {
         if (actualCrc != expectedCrc) {
           return deleteAndNullSafely(file, observedMod, observedLen)
         }
+        val sidecarExpiry = if (sidecar != null) {
+          if (sidecar.binPayloadCrc32 == actualCrc) {
+            sidecar.expiresAtEpochMs
+          } else {
+            // Sidecar belongs to a different payload version; discard it safely.
+            deleteCacheFileSafely(sidecar.file, sidecar.observedLastModified, sidecar.observedLength)
+            0L
+          }
+        } else {
+          0L
+        }
+        val rawExpiry = maxOf(binExpiry, sidecarExpiry)
         val cleanCt = contentType.takeIf { it.isNotEmpty() }
         val cleanEtag = etag.takeIf { it.isNotEmpty() }
         val cleanLm = lastModified.takeIf { it.isNotEmpty() }
@@ -1139,27 +1173,34 @@ internal object WallpaperFastCache {
     }
   }
 
-  private fun readUrlExpirySidecar(dir: File, keyHash: String): Long {
+  private fun readUrlExpirySidecar(dir: File, keyHash: String): UrlExpirySidecar? {
     val sidecar = File(dir, "$keyHash.exp")
-    if (!sidecar.isFile) return 0L
+    if (!sidecar.isFile) return null
     val observedMod = sidecar.lastModified()
     val observedLen = sidecar.length()
     return try {
       DataInputStream(FileInputStream(sidecar)).use { input ->
         if (input.readInt() != URL_EXPIRY_SIDECAR_MAGIC) {
           deleteCacheFileSafely(sidecar, observedMod, observedLen)
-          return 0L
+          return null
         }
         val expiry = input.readLong()
+        val binPayloadCrc = input.readLong()
         val expectedCrc = input.readLong()
-        if (input.read() != -1 || crc32OfLong(expiry) != expectedCrc) {
+        if (input.read() != -1 || crc32OfTwoLongs(expiry, binPayloadCrc) != expectedCrc) {
           deleteCacheFileSafely(sidecar, observedMod, observedLen)
-          return 0L
+          return null
         }
-        expiry
+        UrlExpirySidecar(
+          expiresAtEpochMs = expiry,
+          binPayloadCrc32 = binPayloadCrc,
+          file = sidecar,
+          observedLastModified = observedMod,
+          observedLength = observedLen,
+        )
       }
     } catch (_: IOException) {
-      0L
+      null
     }
   }
 
@@ -1167,15 +1208,19 @@ internal object WallpaperFastCache {
     cacheDir: File,
     url: String,
     expiresAtEpochMs: Long,
+    binPayloadCrc32: Long,
     expectedGeneration: Long = diskGeneration.get(),
   ) {
-    writeUrlExpirySidecar(cacheDir, url, expiresAtEpochMs, expectedGeneration)
+    writeUrlExpirySidecar(cacheDir, url, expiresAtEpochMs, binPayloadCrc32, expectedGeneration)
   }
+
+  internal fun payloadCrc32ForTest(bytes: ByteArray): Long = crc32Of(bytes)
 
   private fun writeUrlExpirySidecar(
     cacheDir: File,
     url: String,
     expiresAtEpochMs: Long,
+    binPayloadCrc32: Long,
     expectedGeneration: Long,
   ) {
     synchronized(diskWriteLock) {
@@ -1190,7 +1235,8 @@ internal object WallpaperFastCache {
         DataOutputStream(FileOutputStream(temp)).use { out ->
           out.writeInt(URL_EXPIRY_SIDECAR_MAGIC)
           out.writeLong(expiresAtEpochMs)
-          out.writeLong(crc32OfLong(expiresAtEpochMs))
+          out.writeLong(binPayloadCrc32)
+          out.writeLong(crc32OfTwoLongs(expiresAtEpochMs, binPayloadCrc32))
         }
         if (diskGeneration.get() != expectedGeneration) {
           temp.delete()
@@ -1417,26 +1463,39 @@ internal object WallpaperFastCache {
     return crc.value
   }
 
-  private fun crc32OfLong(value: Long): Long {
+  private fun crc32OfTwoLongs(first: Long, second: Long): Long {
     val crc = CRC32()
-    val buf = ByteArray(8)
+    val buf = ByteArray(16)
     for (i in 0 until 8) {
-      buf[i] = ((value ushr ((7 - i) * 8)) and 0xFFL).toByte()
+      buf[i] = ((first ushr ((7 - i) * 8)) and 0xFFL).toByte()
+      buf[8 + i] = ((second ushr ((7 - i) * 8)) and 0xFFL).toByte()
     }
     crc.update(buf)
     return crc.value
   }
 
   private fun trimDiskCacheLocked(dir: File, maxBytes: Long, trimTargetBytes: Long) {
-    val files = dir.listFiles { file -> file.isFile && file.name.endsWith(".bin") } ?: return
+    val nowMs = System.currentTimeMillis()
+    val allFiles = dir.listFiles() ?: return
+    val binFiles = ArrayList<File>(allFiles.size)
     var totalBytes = 0L
-    for (file in files) {
-      totalBytes += file.length()
+    for (file in allFiles) {
+      if (!file.isFile) continue
+      val name = file.name
+      if (name.endsWith(".tmp")) {
+        val lastMod = file.lastModified()
+        if (lastMod > 0L && nowMs - lastMod > ORPHAN_TMP_MAX_AGE_MS) {
+          file.delete()
+        }
+      } else if (name.endsWith(".bin")) {
+        binFiles.add(file)
+        totalBytes += file.length()
+      }
     }
     if (totalBytes <= maxBytes) return
 
-    files.sortBy { it.lastModified() }
-    for (file in files) {
+    binFiles.sortBy { it.lastModified() }
+    for (file in binFiles) {
       if (totalBytes <= trimTargetBytes) break
       val size = file.length()
       if (file.delete()) {

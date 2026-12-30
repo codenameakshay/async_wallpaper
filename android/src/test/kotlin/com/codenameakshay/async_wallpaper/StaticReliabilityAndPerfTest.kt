@@ -577,10 +577,19 @@ class StaticReliabilityAndPerfTest {
     // Expired at nowMs + 20_000L before 304 sidecar refresh.
     assertNull(WallpaperFastCache.readUrlFromDiskDir(tempDir, url, nowMs + 20_000L, allowStaleForRevalidation = false))
 
-    // Write tiny 20-byte .exp sidecar extending expiry to nowMs + 120_000L without touching .bin.
     val binFile = File(tempDir, "aw_url_cache").listFiles { f -> f.name.endsWith(".bin") }!!.single()
     val binModBefore = binFile.lastModified()
-    WallpaperFastCache.writeUrlExpirySidecarSync(tempDir, url, nowMs + 120_000L)
+    val payloadCrc = WallpaperFastCache.payloadCrc32ForTest(payload)
+
+    // Sidecar bound to a DIFFERENT payload CRC32 must be rejected and discarded.
+    WallpaperFastCache.writeUrlExpirySidecarSync(tempDir, url, nowMs + 120_000L, binPayloadCrc32 = payloadCrc xor 0xFFL)
+    assertNull(
+      "Mismatched sidecar payload CRC32 must not refresh expiry",
+      WallpaperFastCache.readUrlFromDiskDir(tempDir, url, nowMs + 20_000L, allowStaleForRevalidation = false),
+    )
+
+    // Sidecar bound to the matching payload CRC32 refreshes expiry without rewriting .bin.
+    WallpaperFastCache.writeUrlExpirySidecarSync(tempDir, url, nowMs + 120_000L, binPayloadCrc32 = payloadCrc)
     val refreshed = WallpaperFastCache.readUrlFromDiskDir(tempDir, url, nowMs + 20_000L, allowStaleForRevalidation = false)
     assertNotNull("Sidecar expiry must make cached entry fresh again", refreshed)
     assertEquals(nowMs + 120_000L, refreshed!!.expiresAtEpochMs)

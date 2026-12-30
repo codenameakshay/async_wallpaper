@@ -892,9 +892,20 @@ internal class WallpaperRotationEngine(
 
   private fun trimBlobCache(blobDir: File) {
     synchronized(blobEvictionLock) {
-      val files = blobDir.listFiles { file ->
-        file.isFile && !file.name.startsWith(".tmp-") && file.name.endsWith(".jpg")
-      } ?: return
+      val entries = blobDir.listFiles() ?: return
+      val nowMs = System.currentTimeMillis()
+      val files = ArrayList<File>(entries.size)
+      for (file in entries) {
+        if (!file.isFile) continue
+        val name = file.name
+        if (name.startsWith(".tmp-")) {
+          if (nowMs - file.lastModified() > ABANDONED_TEMP_BLOB_AGE_MS) {
+            file.delete()
+          }
+        } else if (name.endsWith(".jpg")) {
+          files.add(file)
+        }
+      }
       if (files.size <= MAX_BLOB_CACHE_ENTRIES) {
         return
       }
@@ -1006,6 +1017,7 @@ internal class WallpaperRotationEngine(
     private const val MAX_BLOB_CACHE_ENTRIES = 64
     private const val BLOB_TRIM_INTERVAL = 8
     private const val BLOB_TOUCH_INTERVAL_MS = 60_000L
+    private const val ABANDONED_TEMP_BLOB_AGE_MS = 10L * 60_000L
     private const val STREAM_BUFFER_BYTES = 64 * 1024
     private const val COPY_BUFFER_BYTES = 128 * 1024
     private const val MIN_INTERVAL_MINUTES = 15

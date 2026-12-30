@@ -471,9 +471,12 @@ class WallpaperSourceLoader(
         detectedMimeType = mimeType.takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         decoder.isMutableRequired = false
-        // Clamp HDR/F16 wide-gamut sources to 8-bit sRGB to halve peak decode memory while
-        // keeping full ARGB_8888 wallpaper quality.
-        decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+        // Preserve Display-P3 and other RGB color spaces for vivid camera photos, while converting
+        // non-RGB spaces (such as CMYK) cleanly to sRGB.
+        val sourceColorSpace = info.colorSpace
+        if (sourceColorSpace != null && sourceColorSpace.model != ColorSpace.Model.RGB) {
+          decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+        }
         configureImageDecoderTarget(decoder, srcWidth, srcHeight, targetWidth, targetHeight, scaleMode)
       }
     } catch (error: WallpaperSourceException) {
@@ -1170,11 +1173,14 @@ class WallpaperSourceLoader(
 
           val cacheKey = initialUri.toString()
           val cachedEntry = WallpaperFastCache.getUrlForRevalidation(appContext, cacheKey)
-          if (cachedEntry == null) {
-            // Entry was evicted concurrently before 304 arrived; re-issue unconditional GET once.
+          val fingerprintMatches = cachedEntry != null &&
+            (revalidation.contentFingerprint == null || cachedEntry.contentFingerprint == revalidation.contentFingerprint)
+          if (!fingerprintMatches) {
+            // Entry was evicted or replaced concurrently before 304 arrived; re-issue unconditional GET once.
             revalidation = null
             continue
           }
+          val verifiedEntry = cachedEntry!!
           if (noStore) {
             // Server explicitly forbade caching on 304: evict stale validator entry from RAM + disk.
             WallpaperFastCache.removeUrl(appContext, cacheKey)
@@ -1182,20 +1188,20 @@ class WallpaperSourceLoader(
             WallpaperFastCache.refreshUrlAfter304(
               context = appContext,
               url = cacheKey,
-              existing = cachedEntry,
+              existing = verifiedEntry,
               newExpiresAtEpochMs = newExpiry,
               newEtag = newEtag,
               newLastModified = newLastModified,
             )
           }
           return NetworkPayload.InMemory(
-            bytes = cachedEntry.bytes,
-            contentType = cachedEntry.contentType,
+            bytes = verifiedEntry.bytes,
+            contentType = verifiedEntry.contentType,
             expiresAtEpochMs = newExpiry,
             etag = newEtag,
             lastModified = newLastModified,
             noStore = noStore,
-            precomputedFingerprint = cachedEntry.contentFingerprint,
+            precomputedFingerprint = verifiedEntry.contentFingerprint,
             revalidatedFromCache = true,
           )
         }

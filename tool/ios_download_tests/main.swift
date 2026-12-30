@@ -330,6 +330,75 @@ final class DownloadTransportTests: XCTestCase {
     }
   }
 
+  func testIsomWithAvifCompatibleBrandIsAcceptedBySniff() throws {
+    // ISO BMFF box (28 bytes): major="isom", minor=0, compatible=["isom", "avif", "mif1"].
+    let avifWithIsomMajor = Data([
+      0x00, 0x00, 0x00, 0x1C, 0x66, 0x74, 0x79, 0x70,  // size=28, "ftyp"
+      0x69, 0x73, 0x6F, 0x6D,                          // major "isom"
+      0x00, 0x00, 0x00, 0x00,                          // minor 0
+      0x69, 0x73, 0x6F, 0x6D,                          // compat "isom"
+      0x61, 0x76, 0x69, 0x66,                          // compat "avif"
+      0x6D, 0x69, 0x66, 0x31,                          // compat "mif1"
+    ])
+    StubURLProtocol.handler = { request in
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "application/octet-stream"]
+      )!
+      return (response, avifWithIsomMajor)
+    }
+    let fileUrl = try waitForDownload().get()
+    defer { try? FileManager.default.removeItem(at: fileUrl) }
+    XCTAssertEqual(try Data(contentsOf: fileUrl), avifWithIsomMajor)
+
+    // Pure MP4 box (32 bytes): major="isom", compatible=["isom", "iso2", "mp41", "mp42"] -> rejected.
+    let pureMp4 = Data([
+      0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70,  // size=32, "ftyp"
+      0x69, 0x73, 0x6F, 0x6D,                          // major "isom"
+      0x00, 0x00, 0x02, 0x00,                          // minor
+      0x69, 0x73, 0x6F, 0x6D,                          // compat "isom"
+      0x69, 0x73, 0x6F, 0x32,                          // compat "iso2"
+      0x6D, 0x70, 0x34, 0x31,                          // compat "mp41"
+      0x6D, 0x70, 0x34, 0x32,                          // compat "mp42"
+    ])
+    StubURLProtocol.handler = { request in
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "application/octet-stream"]
+      )!
+      return (response, pureMp4)
+    }
+    let mp4Result = waitForDownload()
+    XCTAssertThrowsError(try mp4Result.get()) { error in
+      XCTAssertEqual(error as? WallpaperDownloadTransportError, .invalidImage)
+    }
+  }
+
+  func testRetryAfterCancelAllAndInvalidateFailsCleanlyWithoutCrashing() {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [StubURLProtocol.self]
+    let transport = WallpaperDownloadTransport(configuration: configuration)
+    StubURLProtocol.beforeStartHook = {
+      transport.cancelAllAndInvalidate()
+    }
+    StubURLProtocol.errorBeforeResponseOnce = URLError(.networkConnectionLost)
+    defer {
+      StubURLProtocol.beforeStartHook = nil
+      StubURLProtocol.errorBeforeResponseOnce = nil
+    }
+
+    let finished = expectation(description: "retry after invalidate completes cleanly")
+    var result: Result<URL, Error>!
+    transport.download(from: URL(string: "https://example.test/image.png")!) { downloadResult in
+      result = downloadResult
+      finished.fulfill()
+    }
+    wait(for: [finished], timeout: 5)
+    XCTAssertThrowsError(try result.get()) { error in
+      XCTAssertEqual(error as? WallpaperDownloadTransportError, .transportFailure)
+    }
+  }
+
   func testDownloadAfterCancelAllAndInvalidateFailsCleanlyWithoutCrashing() {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [StubURLProtocol.self]
@@ -683,12 +752,17 @@ final class StubURLProtocol: URLProtocol {
   static var dataChunks: [Data]?
   static var errorAfterBody: Error?
   static var errorBeforeResponseOnce: Error?
+  static var beforeStartHook: (() -> Void)?
   static var redirectHandler: ((URLRequest) -> (HTTPURLResponse, URLRequest))?
 
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
   override func startLoading() {
+    if let hook = Self.beforeStartHook {
+      Self.beforeStartHook = nil
+      hook()
+    }
     if let transient = Self.errorBeforeResponseOnce {
       Self.errorBeforeResponseOnce = nil
       client?.urlProtocol(self, didFailWithError: transient)
@@ -816,6 +890,14 @@ XCTMain([
     (
       "testRejectsMp4FtypBrandEarlyWhileAllowingMislabeledCdnBinaryDownloads",
       DownloadTransportTests.testRejectsMp4FtypBrandEarlyWhileAllowingMislabeledCdnBinaryDownloads
+    ),
+    (
+      "testIsomWithAvifCompatibleBrandIsAcceptedBySniff",
+      DownloadTransportTests.testIsomWithAvifCompatibleBrandIsAcceptedBySniff
+    ),
+    (
+      "testRetryAfterCancelAllAndInvalidateFailsCleanlyWithoutCrashing",
+      DownloadTransportTests.testRetryAfterCancelAllAndInvalidateFailsCleanlyWithoutCrashing
     ),
     (
       "testDownloadAfterCancelAllAndInvalidateFailsCleanlyWithoutCrashing",

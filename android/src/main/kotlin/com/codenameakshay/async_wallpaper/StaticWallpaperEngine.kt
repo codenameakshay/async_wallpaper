@@ -810,6 +810,14 @@ class StaticWallpaperEngine(
       if (offset != exactLen) {
         return null
       }
+      // On the fstat-length fallback path (declaredLength == UNKNOWN_LENGTH), verify trailing EOF
+      // so a concurrently growing file cannot pass through truncated.
+      if (afd.declaredLength == AssetFileDescriptor.UNKNOWN_LENGTH) {
+        val eofProbe = ByteArray(1)
+        if (Os.read(fd, eofProbe, 0, 1) > 0) {
+          return null
+        }
+      }
       val verified = tryExactMatchPassthroughBytes(
         bytes = bytes,
         targetWidth = targetWidth,

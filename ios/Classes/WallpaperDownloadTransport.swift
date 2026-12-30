@@ -46,6 +46,10 @@ enum WallpaperDownloadTransportError: Error, Equatable {
     /// on hostile ultra-high-resolution images (e.g. 16k^2 WebP = ~1 GB RGBA).
     private static let maxTranscodePixelSize = 8192
 
+    /// Maximum pixel count allowed before triggering an ImageIO pixel decode fallback
+    /// (prevents jetsam on hostile 30000x30000 PNG/WebP bombs).
+    private static let maxDecodePixels: Int64 = 200_000_000
+
     /// Validates a downloaded image and prepares it with a Photos-compatible file extension.
     ///
     /// Photos validates a resource file by its extension, so it rejects the extension-less
@@ -104,7 +108,8 @@ enum WallpaperDownloadTransportError: Error, Equatable {
         let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
         let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
         width > 0,
-        height > 0
+        height > 0,
+        Int64(width) * Int64(height) <= maxDecodePixels
       else {
         return nil
       }
@@ -385,6 +390,12 @@ enum WallpaperDownloadTransportError: Error, Equatable {
       }
       let rawProps =
         (CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any]) ?? [:]
+      if let width = (rawProps[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+        let height = (rawProps[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+        width <= 0 || height <= 0 || Int64(width) * Int64(height) > maxDecodePixels
+      {
+        return nil
+      }
       let hasAlpha = (rawProps[kCGImagePropertyHasAlpha] as? NSNumber)?.boolValue ?? false
 
       // Use CreateThumbnailAtIndex with a pixel cap and orientation bake so huge WebPs
@@ -770,34 +781,76 @@ private func isImageIsoBmffBrand(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UI
   }
 }
 
-private func hasRecognizedImageMagicBytes(_ bytes: UnsafePointer<UInt8>, count: Int) -> Bool {
-  guard count >= 12 else { return true }
+private enum MagicSniffOutcome {
+  case recognized
+  case needMoreBytes(targetLength: Int)
+  case rejected
+}
+
+private func hasRecognizedIsoBmffBrand(_ bytes: UnsafePointer<UInt8>, count: Int) -> Bool {
+  guard count >= 12 else { return false }
+  if isImageIsoBmffBrand(bytes[8], bytes[9], bytes[10], bytes[11]) {
+    return true
+  }
+  let boxSize =
+    (UInt64(bytes[0]) << 24) | (UInt64(bytes[1]) << 16) | (UInt64(bytes[2]) << 8)
+    | UInt64(bytes[3])
+  let scanLimit = Int(min(UInt64(count), max(UInt64(12), boxSize)))
+  var offset = 16
+  while offset + 4 <= scanLimit {
+    if isImageIsoBmffBrand(
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3]
+    ) {
+      return true
+    }
+    offset += 4
+  }
+  return false
+}
+
+private func sniffImageMagicBytes(_ bytes: UnsafePointer<UInt8>, count: Int, isFinal: Bool)
+  -> MagicSniffOutcome
+{
+  guard count >= 12 else { return .recognized }
   // JPEG: FF D8 FF
   if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-    return true
+    return .recognized
   }
   // PNG: 89 50 4E 47 0D 0A 1A 0A
   if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
     && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A
   {
-    return true
+    return .recognized
   }
   // GIF: GIF87a / GIF89a
   if bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38
     && (bytes[4] == 0x37 || bytes[4] == 0x39) && bytes[5] == 0x61
   {
-    return true
+    return .recognized
   }
   // WebP: RIFF....WEBP
   if bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
     && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50
   {
-    return true
+    return .recognized
   }
-  // ISO BMFF (HEIC / HEIF / AVIF / JXL / JP2): ....ftyp + recognized image brand
-  // Rejects MP4/MOV video brands (isom/mp41/mp42/qt  /M4V ) immediately on chunk 1.
+  // ISO BMFF (HEIC / HEIF / AVIF / JXL / JP2): ....ftyp + major OR compatible image brand
+  // Accepts `isom` major brand with `avif`/`heic` compatible brand; rejects pure MP4/MOV early.
   if bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
-    return isImageIsoBmffBrand(bytes[8], bytes[9], bytes[10], bytes[11])
+    if hasRecognizedIsoBmffBrand(bytes, count: count) {
+      return .recognized
+    }
+    let boxSize =
+      (UInt64(bytes[0]) << 24) | (UInt64(bytes[1]) << 16) | (UInt64(bytes[2]) << 8)
+      | UInt64(bytes[3])
+    let targetLength = Int(min(UInt64(32), max(UInt64(12), boxSize)))
+    if !isFinal && count < targetLength {
+      return .needMoreBytes(targetLength: targetLength)
+    }
+    return .rejected
   }
   // JPEG XL bare codestream (FF 0A) or ISOBMFF JXL signature box
   if (bytes[0] == 0xFF && bytes[1] == 0x0A)
@@ -805,46 +858,46 @@ private func hasRecognizedImageMagicBytes(_ bytes: UnsafePointer<UInt8>, count: 
       && bytes[4] == 0x4A && bytes[5] == 0x58 && bytes[6] == 0x4C && bytes[7] == 0x20
       && bytes[8] == 0x0D && bytes[9] == 0x0A && bytes[10] == 0x87 && bytes[11] == 0x0A)
   {
-    return true
+    return .recognized
   }
   // JPEG 2000: JP2 signature box or codestream
   if (bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0x00 && bytes[3] == 0x0C
     && bytes[4] == 0x6A && bytes[5] == 0x50 && bytes[6] == 0x20 && bytes[7] == 0x20)
     || (bytes[0] == 0xFF && bytes[1] == 0x4F && bytes[2] == 0xFF && bytes[3] == 0x51)
   {
-    return true
+    return .recognized
   }
   // BMP: "BM" with reserved header bytes 6..9 == 0
   if bytes[0] == 0x42 && bytes[1] == 0x4D
     && bytes[6] == 0x00 && bytes[7] == 0x00 && bytes[8] == 0x00 && bytes[9] == 0x00
   {
-    return true
+    return .recognized
   }
   // TIFF: II*\0 or MM\0*
   if (bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00)
     || (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A)
   {
-    return true
+    return .recognized
   }
   // ICO / CUR: 00 00 01 00 or 00 00 02 00
   if bytes[0] == 0x00 && bytes[1] == 0x00 && (bytes[2] == 0x01 || bytes[2] == 0x02)
     && bytes[3] == 0x00
   {
-    return true
+    return .recognized
   }
   // PSD: "8BPS"
   if bytes[0] == 0x38 && bytes[1] == 0x42 && bytes[2] == 0x50 && bytes[3] == 0x53 {
-    return true
+    return .recognized
   }
   // OpenEXR: 76 2F 31 01
   if bytes[0] == 0x76 && bytes[1] == 0x2F && bytes[2] == 0x31 && bytes[3] == 0x01 {
-    return true
+    return .recognized
   }
   // ICNS: "icns"
   if bytes[0] == 0x69 && bytes[1] == 0x63 && bytes[2] == 0x6E && bytes[3] == 0x73 {
-    return true
+    return .recognized
   }
-  return false
+  return .rejected
 }
 
 private func openTemporaryDownloadFile() throws -> (URL, Int32) {
@@ -1168,6 +1221,7 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
   private static let maxPooledBuffers = 2
   private static let maxTransientRetries = 1
   private static let magicHeaderLength = 12
+  private static let maxMagicHeaderLength = 32
 
   private final class TaskState {
     let task: URLSessionDataTask
@@ -1183,11 +1237,10 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
     var redirectCount = 0
     var receivedHttpResponse = false
     var headerPrefix = (
-      UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-      UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-      UInt8(0), UInt8(0), UInt8(0), UInt8(0)
+      UInt64(0), UInt64(0), UInt64(0), UInt64(0)
     )
     var headerPrefixCount = 0
+    var headerTargetLength = WallpaperDownloadSessionDelegate.magicHeaderLength
     var headerValidated = false
 
     init(
@@ -1424,8 +1477,8 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
       return
     }
     if !state.headerValidated {
-      // Copy at most 12 bytes into the stack tuple without flattening multi-region Data.
-      let needed = Self.magicHeaderLength - state.headerPrefixCount
+      // Copy at most 32 bytes into the stack tuple without flattening multi-region Data.
+      let needed = Self.maxMagicHeaderLength - state.headerPrefixCount
       let take = min(needed, data.count)
       if take > 0 {
         withUnsafeMutableBytes(of: &state.headerPrefix) { dstRaw in
@@ -1434,12 +1487,17 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
         }
         state.headerPrefixCount += take
       }
-      if state.headerPrefixCount >= Self.magicHeaderLength {
-        let valid: Bool = withUnsafeBytes(of: &state.headerPrefix) { raw in
-          guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
-          return hasRecognizedImageMagicBytes(base, count: Self.magicHeaderLength)
+      if state.headerPrefixCount >= state.headerTargetLength {
+        let outcome: MagicSniffOutcome = withUnsafeBytes(of: &state.headerPrefix) { raw in
+          guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return .rejected }
+          return sniffImageMagicBytes(base, count: state.headerPrefixCount, isFinal: false)
         }
-        guard valid else {
+        switch outcome {
+        case .recognized:
+          state.headerValidated = true
+        case .needMoreBytes(let targetLength):
+          state.headerTargetLength = min(Self.maxMagicHeaderLength, targetLength)
+        case .rejected:
           finish(
             taskIdentifier: dataTask.taskIdentifier,
             result: .failure(WallpaperDownloadTransportError.invalidImage),
@@ -1447,7 +1505,6 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
           )
           return
         }
-        state.headerValidated = true
       }
     }
     do {
@@ -1495,6 +1552,19 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
         taskIdentifier: task.taskIdentifier,
         result: .failure(WallpaperDownloadTransportError.emptyResponse)
       )
+    } else if !state.headerValidated && state.headerPrefixCount >= Self.magicHeaderLength {
+      let outcome: MagicSniffOutcome = withUnsafeBytes(of: &state.headerPrefix) { raw in
+        guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return .rejected }
+        return sniffImageMagicBytes(base, count: state.headerPrefixCount, isFinal: true)
+      }
+      if case .recognized = outcome, let temporaryFile = state.temporaryFile {
+        finish(taskIdentifier: task.taskIdentifier, result: .success(temporaryFile))
+      } else {
+        finish(
+          taskIdentifier: task.taskIdentifier,
+          result: .failure(WallpaperDownloadTransportError.invalidImage)
+        )
+      }
     } else if let temporaryFile = state.temporaryFile {
       finish(taskIdentifier: task.taskIdentifier, result: .success(temporaryFile))
     } else {

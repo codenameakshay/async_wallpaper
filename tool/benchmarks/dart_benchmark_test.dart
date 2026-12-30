@@ -98,6 +98,10 @@ void main() {
         sdkInt: 35,
       ),
     );
+    mockChannel(
+      'dev.flutter.pigeon.async_wallpaper.WallpaperApi.getPlatformVersion',
+      'Android 15',
+    );
 
     final urls100 = List<WallpaperRotationSource>.generate(
       100,
@@ -105,6 +109,14 @@ void main() {
         sourceType: WallpaperSourceType.url,
         source:
             'https://cdn.example.com/wallpapers/collection-2026/ultra_hd_$i.jpg?w=3840&q=95#hero',
+      ),
+    );
+    final dedupUrls100 = List<WallpaperRotationSource>.generate(
+      100,
+      (i) => WallpaperRotationSource(
+        sourceType: WallpaperSourceType.url,
+        source:
+            'https://cdn.example.com/wallpapers/collection-2026/ultra_hd_${i % 10}.jpg?w=3840&q=95#hero',
       ),
     );
     final dailyEntries100 = List<DailyScheduleEntry>.generate(
@@ -218,6 +230,63 @@ void main() {
       () async {
         final s = await AsyncWallpaper.checkMaterialYouSupport();
         expect(s.isSupported, isTrue);
+      },
+    );
+
+    results['dart_source_bytes_16mb_construct_us'] = await benchUs(
+      10,
+      2,
+      () async {
+        final s = WallpaperSource.bytes(payload16Mb);
+        expect(s.byteLength, payload16Mb.length);
+      },
+    );
+
+    results['dart_platform_version_warm_us'] = await benchUs(500, 20, () async {
+      final v = await AsyncWallpaper.platformVersion;
+      expect(v, 'Android 15');
+    });
+
+    results['dart_rotation_100_dedup_urls_validate_us'] = await benchUs(
+      50,
+      5,
+      () async {
+        final r = await AsyncWallpaper.startWallpaperRotation(
+          WallpaperRotationRequest(
+            sources: dedupUrls100,
+            target: WallpaperTarget.home,
+            intervalMinutes: 60,
+          ),
+        );
+        expect(r.isSuccess, isTrue);
+      },
+    );
+
+    const contentUriReq = StaticWallpaperRequest(
+      source: WallpaperSource.contentUri(
+        'content://media/external/images/media/12345',
+      ),
+      target: WallpaperTarget.home,
+    );
+    results['dart_content_uri_100_validate_us'] = await benchUs(
+      20,
+      5,
+      () async {
+        for (var i = 0; i < 100; i++) {
+          final r = await AsyncWallpaper.applyWallpaper(contentUriReq);
+          expect(r.status, WallpaperOperationStatus.applied);
+        }
+      },
+    );
+
+    results['dart_opengl_60kb_shader_repeat_us'] = await benchUs(
+      500,
+      20,
+      () async {
+        final r = await AsyncWallpaper.setOpenGlLiveWallpaper(
+          OpenGlLiveWallpaperRequest(fragmentShader: shader60Kb),
+        );
+        expect(r.status, WallpaperOperationStatus.previewOpened);
       },
     );
 

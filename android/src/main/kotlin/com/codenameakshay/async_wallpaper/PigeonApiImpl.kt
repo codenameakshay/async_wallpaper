@@ -1472,7 +1472,7 @@ class PigeonApiImpl(
     if (interruptedWhileWaiting) {
       Thread.currentThread().interrupt()
     }
-    return result?.getOrThrow() ?: throw MainThreadUnavailableException()
+    return mainThreadResult(result)
   }
 
   private fun awaitMainOperationCompletion(latch: CountDownLatch) {
@@ -1516,8 +1516,6 @@ class PigeonApiImpl(
       VideoValidationFailure.RETRIEVER_FAILURE -> ERROR_VIDEO_PREPARATION_FAILED
     }
   }
-
-  private class MainThreadUnavailableException : IllegalStateException()
 
   companion object {
     private const val TAG = "AsyncWallpaper"

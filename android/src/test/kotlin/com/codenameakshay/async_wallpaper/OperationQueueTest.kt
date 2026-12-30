@@ -7,6 +7,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -28,6 +30,16 @@ class OperationQueueTest {
     assertFalse(gate.cancelBeforeStart())
     gate.complete()
     assertEquals(MainThreadOperationGate.State.COMPLETED, gate.currentState())
+  }
+
+  @Test
+  fun `main thread result keeps a null value apart from an operation that never ran`() {
+    assertNull(mainThreadResult(Result.success<String?>(null)))
+    assertEquals("value", mainThreadResult(Result.success("value")))
+    assertThrows(MainThreadUnavailableException::class.java) { mainThreadResult<String?>(null) }
+    assertThrows(IllegalArgumentException::class.java) {
+      mainThreadResult<String?>(Result.failure(IllegalArgumentException()))
+    }
   }
 
   @Test

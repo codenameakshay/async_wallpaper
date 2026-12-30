@@ -29,3 +29,14 @@ internal class MainThreadOperationGate {
     COMPLETED,
   }
 }
+
+/** The main thread did not run the operation. */
+internal class MainThreadUnavailableException : IllegalStateException()
+
+/**
+ * Returns what the main-thread operation returned, or rethrows its error.
+ *
+ * An operation may return null. Only a missing [result] means that it never ran.
+ */
+internal fun <T> mainThreadResult(result: Result<T>?): T =
+  (result ?: throw MainThreadUnavailableException()).getOrThrow()

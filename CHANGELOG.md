@@ -1,3 +1,7 @@
+## 3.9.1
+
+- Android: video live wallpapers open the system preview again. In 3.9.0, `openLiveWallpaperPreview` always returned `foregroundRequired` and never opened the preview, even with the app on screen. The Dart API is unchanged.
+
 ## 3.9.0
 
 Performance and reliability release across Android, iOS, and Dart. The Dart API gains one method and one constructor, and existing calls compile unchanged. See [doc/benchmarks.md](doc/benchmarks.md) for measured Android 15 emulator, Dart VM, and iOS results, and the [migration guide](doc/migration.md#from-38-to-39) for behavior changes.

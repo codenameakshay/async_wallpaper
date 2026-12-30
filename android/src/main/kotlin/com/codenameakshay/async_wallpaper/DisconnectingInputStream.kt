@@ -111,7 +111,7 @@ internal fun drainAndCloseForKeepAlive(
 
 /** Shared HTTP transfer helpers for [WallpaperSourceLoader] and [BoundedSourceOpener]. */
 internal object HttpTransferPolicy {
-  const val DEFAULT_USER_AGENT = "AsyncWallpaper/3.8 (Android)"
+  const val DEFAULT_USER_AGENT = "AsyncWallpaper/3.9 (Android)"
   const val HEADER_USER_AGENT = "User-Agent"
   const val HEADER_ACCEPT = "Accept"
   const val HEADER_ACCEPT_ENCODING = "Accept-Encoding"

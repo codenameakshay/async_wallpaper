@@ -35,7 +35,7 @@ Flutter plugin to set wallpapers on Android and save them to Photos on iOS.
 
 ```yaml
 dependencies:
-  async_wallpaper: ^3.8.2
+  async_wallpaper: ^3.9.0
 ```
 
 ```dart
@@ -69,7 +69,9 @@ if (result.status == WallpaperOperationStatus.applied) {
 }
 ```
 
-Sources: `WallpaperSource.url` (HTTPS), `filePath`, `contentUri`, `bytes`.
+Sources: `WallpaperSource.url` (HTTPS), `filePath`, `contentUri`, `bytes`, `bytesView`. `bytesView` does not copy the buffer, so do not change it while the request is in use.
+
+To make a later apply faster on Android, call `AsyncWallpaper.prewarmWallpaper(request)` first, for example when the user opens a wallpaper. It prepares and caches the image without changing the wallpaper, and returns `false` if it could not.
 
 ### Video live wallpaper
 

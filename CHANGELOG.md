@@ -1,24 +1,24 @@
-## Unreleased
+## 3.9.0
 
-Ultrafast performance and ultra-reliability overhaul across Android, Dart, and iOS. See [doc/benchmarks.md](doc/benchmarks.md) for measured Android 15 emulator (`ROG-Strix-AK`), Dart VM, and iOS/Swift results.
+Performance and reliability release across Android, iOS, and Dart. The Dart API gains one method and one constructor, and existing calls compile unchanged. See [doc/benchmarks.md](doc/benchmarks.md) for measured Android 15 emulator, Dart VM, and iOS results, and the [migration guide](doc/migration.md#from-38-to-39) for behavior changes.
 
-### New Additive APIs
+### New APIs
 
-- **`AsyncWallpaper.prewarmWallpaper(StaticWallpaperRequest)`**: Pre-fetches, decodes, EXIF-orients, transforms, and caches display-sized streams in RAM and persistent disk cache (`aw_prepared_cache`) so subsequent `applyWallpaper` calls skip 100% of source loading and encoding.
+- **`AsyncWallpaper.prewarmWallpaper(StaticWallpaperRequest)`**: Pre-fetches, decodes, EXIF-orients, transforms, and caches display-sized streams in RAM and persistent disk cache (`aw_prepared_cache`) so a later `applyWallpaper` call can skip decoding and encoding. URL sources also skip the download while the response is fresh. Android only; other platforms return `false`.
 - **`WallpaperSource.bytesView(Uint8List)`**: Zero-copy opt-in constructor for callers handing off owned or immutable byte buffers (eliminates multi-megabyte defensive copies on construction and wire serialization; `WallpaperSource.bytes` keeps its defensive copy).
 
-### Performance Improvements
+### Performance
 
 - **Android static apply, caching & downloads**: Single-syscall `Os.stat`/`Os.fstat` + `st_ctime` fingerprinting (including single-open `CONTENT_URI` reuse), persistent CRC32-verified disk prepared-stream cache (`aw_prepared_cache`), `TRIM_MEMORY_UI_HIDDEN` 50% trim instead of full eviction, upright exact-size opaque PNG/URL/CONTENT_URI passthrough, singleflight URL fetch coalescing, HTTP `ETag`/`Last-Modified` 304 conditional revalidation with 20-byte `EXP2` expiry sidecars, RAM-buffered MediaStore validation reusing `WallpaperFastCache` (no FUSE read-back), and parallel OpenGL multi-texture fetching.
 - **Android rotation, daily schedule, video & OpenGL**: Process-wide `HardlinkSupport` one-shot probe (eliminates Android 10–15 SELinux `link(2)` audit spam), crash-consistent `file.mp4.pending_reuse` marker avoiding multi-megabyte active-video re-copies, off-main-thread `promoteVideoAsset`, lock-free rotation generation staging (`stageRotation`/`commitStagedRotation`) outside `WallpaperRotationCoordinator`, persistent `filesDir/async_wallpaper_blobs` surviving `stop()`, `DailyScheduleMath` cloned-`TimeZone` offset caching + O(log N) immutable binary search, `WallpaperRotationScheduleMath` epoch math without `Calendar` allocations, L1 + persistent driver shader-check caching, CRC32-verified GLES program binary caching (`AWG2`), and 64-row stripped upright GL texture uploads cutting peak texture RAM ~16×.
 - **iOS & Dart**: Single-FD POSIX PNG/JPEG header/EOF fast-path validation (with ImageIO fallback for Motion Photos/SEFT/trailing data) cutting 4K PNG validation from `55.8 ms` to `0.011 ms` (**5,035×**) and isolated 4K JPEG validation to `0.016 ms` (**2,151×** vs pre-3.8 baseline), upfront `Content-Type` + 32-byte `ftyp` compatible-brand magic-byte sniff, lazy `URLSession` initialization, fused 128-byte LUT Dart URL/ContentURI validation, playlist URL deduplication, memoized `platformVersion`, and deduplicated `checkMaterialYouSupport`.
 
-### Reliability Hardening & Behavior Notes
+### Reliability and behavior notes
 
 - **Android static & network resilience**: Detects silent `WallpaperManager.setStream() <= 0` failures (with `beforeId`/`afterId` verification), guards Fast Path 0 against live wallpapers and non-monotonic OEM wallpaper IDs, retries transient network errors (including Android 15 libcore OkHttp wrapped `EOFException` and HTTP `408`/`429`/`502`/`503`/`504`) with bounded backoff, preserves lossless PNG encoding for PNG sources and Display-P3 RGB color spaces, adds MediaStore `DATE_ADDED`/`DATE_MODIFIED` on API 24–28, adds `FLAG_GRANT_READ_URI_PERMISSION` + `ClipData` on `openSystemCropper`, and supports Google Drive/virtual document `openTypedAssetFileDescriptor` fallback.
 - **Android rotation, daily schedule, video & OpenGL**: Moves `WallpaperTimeOfDayReceiver` off the main thread under `goAsync()`, preserves rotation intervals across `ACTION_MY_PACKAGE_REPLACED` while re-arming Time-of-Day alarms, catches corrupt `SharedPreferences` JSON/types, retries transient `DailyScheduleWorker` failures, verifies target file size against in-place `O_TRUNC`, recovers from `VideoLiveWallpaper` `MEDIA_ERROR_SERVER_DIED` and `VideoFitRenderer` `EGL_CONTEXT_LOST`/`EGL_BAD_SURFACE` with bounded backoff and tainted-surface protection, and protects `OpenGlLiveWallpaper` against `EGL_CONTEXT_LOST` spin loops and `TiltSensor` leaks.
 - **OpenGL behavior notes**:
-  - OpenGL textures now apply EXIF orientation consistently across all API levels (API 24–27 `BitmapFactory` matches API 28+ `ImageDecoder`).
+  - OpenGL textures now apply EXIF orientation consistently on API 24–36. Earlier versions ignored it.
   - `ShaderProgramValidator` now closes `#define`-hidden `for` loops, rejects loop-counter mutations inside loop bodies (preserving `.x`/`.y` swizzle assignments), and enforces a combined nested-loop iteration cap of `1024` (preserving per-loop cap `128`, including `16×16` and `32×32` kernels).
 - **iOS & Dart**: Prevents `NSGenericException` on invalidated `URLSession` download/retry/detach races, handles Motion Photos / trailing-data PNGs via ImageIO fallback with a 200 MP decode cap, transcodes non-Photos-native formats (WebP/ICO/BMP) with EXIF transform and an 8192 px cap, checks `NSPhotoLibraryAddUsageDescription` before Photos calls, sweeps orphaned temp files, caps redirects at 5 hops, retries transient `-1005` connection drops, normalizes IDN/Unicode/fragments on iOS 13+, and aligns Dart/Android/iOS URL & port validation.
 

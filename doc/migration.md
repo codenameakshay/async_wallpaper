@@ -1,5 +1,16 @@
 # Migration guide
 
+## From 3.8 to 3.9
+
+The public Dart API only gains one method and one constructor. Existing calls compile unchanged. Update the version and check these points.
+
+- **New `AsyncWallpaper.prewarmWallpaper(StaticWallpaperRequest)`.** It loads, decodes, and encodes a static wallpaper into the plugin's cache on Android without changing the current wallpaper. A later `applyWallpaper` with the same source and scale mode can then reuse the prepared image. It returns `true` when the image was prepared. It returns `false` for an invalid source, a failed load, the `systemCropper` and `systemPicker` strategies, and every platform other than Android. You can ignore a `false` and call `applyWallpaper` as usual. A URL is requested again on apply unless its response is still fresh (`Cache-Control: max-age` or `Expires`).
+- **New `WallpaperSource.bytesView(Uint8List)`.** It keeps a reference to your buffer instead of copying it. Do not change the buffer while the source, or a request that contains it, is in use. `WallpaperSource.bytes` still makes a defensive copy.
+- **OpenGL textures follow EXIF orientation on API 24–36.** Before, the renderer ignored the EXIF orientation tag, so a rotated camera photo was drawn sideways. If your app or shader rotates such textures to compensate, remove that rotation.
+- **Nested shader loops are capped at 1024 combined iterations.** Each `for` loop still allows at most 128 iterations, and now the product of nested loops must not exceed 1024. `16×16` and `32×32` kernels pass. `64×32` fails with `shader-loop-limit-exceeded`. A shader that changes a loop counter inside the loop body fails with `shader-dynamic-loop`. A `#define` whose body contains a loop keyword fails with `shader-forbidden-construct`.
+- **URL wallpapers with an `ETag` or `Last-Modified` header are stored for revalidation.** When the stored image is no longer fresh, the plugin asks the server and reuses the image only after a `304 Not Modified` response. `no-store` responses and redirecting URLs are still never stored.
+- **Android image requests send their own `User-Agent`.** It is `AsyncWallpaper/3.9 (Android)` instead of the system default. If your image server or CDN filters by `User-Agent`, allow it.
+
 ## From 3.7 to 3.8
 
 The public Dart API is unchanged. Update the version and check these behavior notes.

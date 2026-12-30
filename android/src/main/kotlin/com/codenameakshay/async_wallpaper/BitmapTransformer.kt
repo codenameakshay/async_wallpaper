@@ -11,6 +11,7 @@ import android.hardware.display.DisplayManager
 import android.view.Display
 import android.view.Surface
 import androidx.core.graphics.createBitmap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -328,9 +329,17 @@ object BitmapTransformer {
   @Volatile
   private var cachedCanvasSize: CachedCanvasSize? = null
 
+  private val displayListenerRegistered = AtomicBoolean(false)
+
+  internal fun clearCanvasSizeCache() {
+    cachedCanvasSize = null
+  }
+
   /** The wallpaper canvas for the default display; needs no Activity, so workers can use it. */
   fun wallpaperCanvasSize(context: Context): Pair<Int, Int> {
-    val resources = context.resources
+    val appContext = context.applicationContext ?: context
+    registerDisplayListener(appContext)
+    val resources = appContext.resources
     val orientation = resources.configuration.orientation
     val metrics = resources.displayMetrics
     val metricsWidth = metrics.widthPixels
@@ -345,7 +354,17 @@ object BitmapTransformer {
       return cached.result
     }
 
-    val display = context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+    val display = appContext.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+    val computed = fallbackCanvasSize(display, metricsWidth, metricsHeight)
+    cachedCanvasSize = CachedCanvasSize(orientation, metricsWidth, metricsHeight, computed)
+    return computed
+  }
+
+  private fun fallbackCanvasSize(
+    display: Display?,
+    metricsWidth: Int,
+    metricsHeight: Int,
+  ): Pair<Int, Int> {
     val size = Point()
     if (display != null) {
       @Suppress("DEPRECATION")
@@ -354,9 +373,35 @@ object BitmapTransformer {
       size.set(metricsWidth, metricsHeight)
     }
     val rotated = display?.rotation == Surface.ROTATION_90 || display?.rotation == Surface.ROTATION_270
-    val computed = BitmapTransformMath.wallpaperCanvasSize(size.x, size.y, rotated)
-    cachedCanvasSize = CachedCanvasSize(orientation, metricsWidth, metricsHeight, computed)
-    return computed
+    return BitmapTransformMath.wallpaperCanvasSize(size.x, size.y, rotated)
+  }
+
+  private fun registerDisplayListener(appContext: Context) {
+    if (!displayListenerRegistered.compareAndSet(false, true)) return
+    runCatching {
+      val dm = appContext.getSystemService(DisplayManager::class.java) ?: run {
+        displayListenerRegistered.set(false)
+        return
+      }
+      dm.registerDisplayListener(
+        object : DisplayManager.DisplayListener {
+          override fun onDisplayAdded(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) cachedCanvasSize = null
+          }
+
+          override fun onDisplayRemoved(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) cachedCanvasSize = null
+          }
+
+          override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY) cachedCanvasSize = null
+          }
+        },
+        null,
+      )
+    }.onFailure {
+      displayListenerRegistered.set(false)
+    }
   }
 
   /** Calculates and applies a scale mode in one call. */

@@ -20,28 +20,34 @@ internal class TiltSensor(
   private val manager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
   private val sensor = manager?.let(::tiltSensorOf)
   private val rotation = FloatArray(9)
+  private val sensorLock = Any()
+  @Volatile
   private var registered = false
   val tracker = TiltTracker()
 
   /** Registers while [active] is true and unregisters otherwise. Without a sensor the tilt stays (0, 0). */
   fun setActive(active: Boolean) {
-    if (active == registered) {
-      return
-    }
-    val currentManager = manager ?: return
-    val currentSensor = sensor ?: return
-    if (active) {
-      tracker.reset()
-      registered = currentManager.registerListener(
-        this,
-        currentSensor,
-        samplingPeriodUs,
-        samplingPeriodUs,
-        handler,
-      )
-    } else {
-      currentManager.unregisterListener(this)
-      registered = false
+    synchronized(sensorLock) {
+      if (active == registered) {
+        return
+      }
+      val currentManager = manager ?: return
+      val currentSensor = sensor ?: return
+      if (active) {
+        tracker.reset()
+        registered = runCatching {
+          currentManager.registerListener(
+            this,
+            currentSensor,
+            samplingPeriodUs,
+            samplingPeriodUs,
+            handler,
+          )
+        }.getOrDefault(false)
+      } else {
+        runCatching { currentManager.unregisterListener(this) }
+        registered = false
+      }
     }
   }
 
@@ -114,6 +120,20 @@ internal class TiltTracker {
     baseX += (unitX - baseX) * REST_FOLLOW
     baseY += (unitY - baseY) * REST_FOLLOW
     baseZ += (unitZ - baseZ) * REST_FOLLOW
+    // Guard against 180-degree flips collapsing the linear rest-pose vector toward zero.
+    val baseLenSq = baseX * baseX + baseY * baseY + baseZ * baseZ
+    if (baseLenSq < MIN_BASE_LEN_SQ) {
+      val baseLen = sqrt(baseLenSq)
+      if (baseLen >= MIN_UP_LENGTH) {
+        baseX /= baseLen
+        baseY /= baseLen
+        baseZ /= baseLen
+      } else {
+        baseX = unitX
+        baseY = unitY
+        baseZ = unitZ
+      }
+    }
     x = ((baseX - unitX) / FULL_TILT).coerceIn(-1f, 1f)
     // The Y/Z cross component keeps pitch signed even when the rest pose is upright.
     y = ((baseY * unitZ - baseZ * unitY) / FULL_TILT).coerceIn(-1f, 1f)
@@ -126,5 +146,6 @@ internal class TiltTracker {
     /** Share of the gap to the current pose the rest pose closes per sample, about a 7 s time constant at 15 Hz. */
     const val REST_FOLLOW = 0.01f
     private const val MIN_UP_LENGTH = 0.001f
+    private const val MIN_BASE_LEN_SQ = 0.25f
   }
 }

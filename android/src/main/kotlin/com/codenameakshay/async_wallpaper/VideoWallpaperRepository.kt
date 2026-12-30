@@ -185,8 +185,23 @@ class VideoWallpaperRepository(
       return@withLock PreparedVideo(destination, metadata)
     }
 
+    // Active -> Pending zero-copy reuse marker fast path (e.g. scale-mode change or re-preview of
+    // the already-active video). Avoids Os.link (SELinux-denied on Android 10–15 and makes POSIX
+    // rename a no-op) while preserving full V2 crash recovery via file.mp4.pending_reuse.
+    val activeFingerprint = activeFingerprintsByDirectory[directoryKey]
+    matchCachedFingerprintLocked(source, activeFile, activeFingerprint)?.let { metadata ->
+      if (stagePendingReuseLocked(activeFile, metadata)) {
+        publishPendingReuseCandidateLocked(directoryKey, token, activeFile, metadata)
+        if (activeFingerprint != null) {
+          pendingFingerprintsByDirectory[directoryKey] = activeFingerprint
+        }
+        return@withLock PreparedVideo(activeFile, metadata)
+      }
+    }
+
     val preCopySnapshot = snapshotSourceFile(source)
     prepareFileLocked(source, destination) { metadata ->
+      runCatching { fileSystem.delete(pendingReuseFile) }
       publishPendingCandidateLocked(directoryKey, token, destination, metadata)
       recordFingerprintLocked(pendingFingerprintsByDirectory, directoryKey, preCopySnapshot, destination, metadata)
     }
@@ -202,6 +217,7 @@ class VideoWallpaperRepository(
     val token = Any()
     val destination = pendingFile
     prepareLocked(source, destination) { metadata ->
+      runCatching { fileSystem.delete(pendingReuseFile) }
       pendingFingerprintsByDirectory.remove(directoryKey)
       publishPendingCandidateLocked(directoryKey, token, destination, metadata)
     }
@@ -255,16 +271,29 @@ class VideoWallpaperRepository(
     recoverPromotionLocked()
     cleanupTemporaryFilesLocked()
     val pending = pendingFile
+    // Fast path for reusing the already-active video file (only scale mode may change).
+    if (!pending.exists() && pendingReuseFile.isFile) {
+      val reuseMetadata = readValidPendingReuseLocked(activeFile)
+      if (reuseMetadata != null) {
+        return promotePendingReuseLocked(scaleMode, reuseMetadata)
+      }
+      runCatching { fileSystem.delete(pendingReuseFile) }
+    }
+
     val recorded = if (token != null) pendingSnapshotsByDirectory[directoryKey] else null
+    val pendingStat = statFilePrecise(pending.path)
     val metadata = if (
       recorded != null &&
       recorded.token === token &&
       recorded.validator === validator &&
       pending.isFile &&
       pending.length() == recorded.pendingLength &&
-      pending.lastModified() == recorded.pendingLastModified
+      pending.lastModified() == recorded.pendingLastModified &&
+      (recorded.pendingStat == null || pendingStat == recorded.pendingStat)
     ) {
       recorded.metadata
+    } else if (validator === DEFAULT_VALIDATOR) {
+      readPersistedPendingMetadataLocked(pending, pendingStat) ?: validator.validate(pending)
     } else {
       validator.validate(pending)
     }
@@ -274,27 +303,78 @@ class VideoWallpaperRepository(
       VideoScaleModePersistence.readExact(activeScaleModeFile) == scaleMode
     if (scaleModeUnchanged) {
       fileSystem.replaceAtomically(pending, activeFile)
+      runCatching { fileSystem.delete(pendingMetadataFile) }
+      runCatching { fileSystem.delete(pendingReuseFile) }
       return PreparedVideo(activeFile, metadata)
     }
 
-    var scaleModeCandidate: File? = null
     try {
       writePromotionJournalLocked()
       val candidate = stageScaleModeLocked(scaleMode)
-      scaleModeCandidate = candidate
-      fileSystem.replaceAtomically(candidate, activeScaleModeFile)
-      scaleModeCandidate = null
+      var scaleModeReplaced = false
+      try {
+        fileSystem.replaceAtomically(candidate, activeScaleModeFile)
+        scaleModeReplaced = true
+      } finally {
+        if (!scaleModeReplaced) {
+          fileSystem.delete(candidate)
+        }
+      }
       // Keep the active video at its canonical path until this final atomic replacement.
       fileSystem.replaceAtomically(pending, activeFile)
     } catch (error: Exception) {
       runCatching { recoverPromotionLocked() }.onFailure(error::addSuppressed)
       throw error
-    } finally {
-      scaleModeCandidate?.let(fileSystem::delete)
     }
     // Journal cleanup cannot undo the committed rename. A later read can use the committed
     // mode while mutations keep the marker as a witness until a repository entry clears it.
     runCatching { fileSystem.delete(promotionJournalFile) }
+    runCatching { fileSystem.delete(pendingMetadataFile) }
+    runCatching { fileSystem.delete(pendingReuseFile) }
+    return PreparedVideo(activeFile, metadata)
+  }
+
+  /**
+   * Commits a reuse promotion (active video stays in place; only scale mode updates).
+   * Deleting [pendingReuseFile] is the atomic commit point mirrored by [recoverPromotionLocked].
+   */
+  private fun promotePendingReuseLocked(
+    scaleMode: VideoWallpaperScaleMode,
+    metadata: VideoMetadata,
+  ): PreparedVideo {
+    val scaleModeUnchanged = !promotionJournalFile.exists() &&
+      activeScaleModeFile.isFile &&
+      VideoScaleModePersistence.readExact(activeScaleModeFile) == scaleMode
+    if (scaleModeUnchanged) {
+      if (!fileSystem.delete(pendingReuseFile)) {
+        throw IOException("Unable to clear pending video reuse marker.")
+      }
+      runCatching { fileSystem.delete(pendingMetadataFile) }
+      return PreparedVideo(activeFile, metadata)
+    }
+
+    try {
+      writePromotionJournalLocked()
+      val candidate = stageScaleModeLocked(scaleMode)
+      var scaleModeReplaced = false
+      try {
+        fileSystem.replaceAtomically(candidate, activeScaleModeFile)
+        scaleModeReplaced = true
+      } finally {
+        if (!scaleModeReplaced) {
+          fileSystem.delete(candidate)
+        }
+      }
+      // Atomic commit point: removing the reuse marker finalizes the new scale mode.
+      if (!fileSystem.delete(pendingReuseFile)) {
+        throw IOException("Unable to commit pending video reuse promotion.")
+      }
+    } catch (error: Exception) {
+      runCatching { recoverPromotionLocked() }.onFailure(error::addSuppressed)
+      throw error
+    }
+    runCatching { fileSystem.delete(promotionJournalFile) }
+    runCatching { fileSystem.delete(pendingMetadataFile) }
     return PreparedVideo(activeFile, metadata)
   }
 
@@ -381,6 +461,102 @@ class VideoWallpaperRepository(
     }
   }
 
+  private fun stagePendingReuseLocked(active: File, metadata: VideoMetadata): Boolean {
+    if (!active.isFile) return false
+    val activeLength = active.length()
+    if (activeLength <= 0L) return false
+    val activeLastModified = active.lastModified()
+    val stat = statFilePrecise(active.path)
+    val payload = buildString {
+      append("REUSE|")
+      if (stat != null) {
+        append("S|${stat.dev}|${stat.ino}|${stat.size}|${stat.mtimeSec}|${stat.mtimeNsec}|${stat.ctimeSec}|${stat.ctimeNsec}|")
+      } else {
+        append("F|0|0|$activeLength|$activeLastModified|0|0|0|")
+      }
+      append("${metadata.mimeType}|${metadata.width}|${metadata.height}|${metadata.rotationDegrees}|${metadata.durationMillis}")
+    }
+    var tempFile: File? = null
+    return try {
+      val stagedTemp = fileSystem.createTempFile(storageDirectory, tempFilePrefix(), TEMP_FILE_SUFFIX)
+      tempFile = stagedTemp
+      ByteArrayInputStream(payload.toByteArray(StandardCharsets.UTF_8)).use { input ->
+        fileSystem.copyAndSync(input, stagedTemp)
+      }
+      replacementLock.withLock {
+        fileSystem.replaceAtomically(stagedTemp, pendingReuseFile)
+        tempFile = null
+        // Never leave a stale pending.mp4 alongside pending_reuse.
+        runCatching { fileSystem.delete(pendingFile) }
+        runCatching { fileSystem.delete(pendingMetadataFile) }
+      }
+      true
+    } catch (_: Exception) {
+      false
+    } finally {
+      tempFile?.let(fileSystem::delete)
+    }
+  }
+
+  private fun readValidPendingReuseLocked(active: File): VideoMetadata? {
+    if (!active.isFile || !pendingReuseFile.isFile) return null
+    return runCatching {
+      val parts = pendingReuseFile.readText(StandardCharsets.UTF_8).trim().split('|')
+      if (parts.size != 14 || parts[0] != "REUSE") return@runCatching null
+      val kind = parts[1]
+      val dev = parts[2].toLongOrNull() ?: return@runCatching null
+      val ino = parts[3].toLongOrNull() ?: return@runCatching null
+      val size = parts[4].toLongOrNull() ?: return@runCatching null
+      val mtimeSec = parts[5].toLongOrNull() ?: return@runCatching null
+      val mtimeNsec = parts[6].toLongOrNull() ?: return@runCatching null
+      val ctimeSec = parts[7].toLongOrNull() ?: return@runCatching null
+      val ctimeNsec = parts[8].toLongOrNull() ?: return@runCatching null
+      if (kind == "S") {
+        val currentStat = statFilePrecise(active.path) ?: return@runCatching null
+        if (currentStat.dev != dev ||
+          currentStat.ino != ino ||
+          currentStat.size != size ||
+          currentStat.mtimeSec != mtimeSec ||
+          currentStat.mtimeNsec != mtimeNsec ||
+          currentStat.ctimeSec != ctimeSec ||
+          currentStat.ctimeNsec != ctimeNsec
+        ) {
+          return@runCatching null
+        }
+      } else if (kind == "F") {
+        if (active.length() != size || active.lastModified() != mtimeSec) {
+          return@runCatching null
+        }
+      } else {
+        return@runCatching null
+      }
+      val mimeType = parts[9].takeIf { it.startsWith("video/") } ?: return@runCatching null
+      val width = parts[10].toIntOrNull()?.takeIf { it > 0 } ?: return@runCatching null
+      val height = parts[11].toIntOrNull()?.takeIf { it > 0 } ?: return@runCatching null
+      val rotation = parts[12].toIntOrNull() ?: return@runCatching null
+      val duration = parts[13].toLongOrNull()?.takeIf { it > 0L } ?: return@runCatching null
+      VideoMetadata(mimeType, width, height, rotation, duration)
+    }.getOrNull()
+  }
+
+  private fun publishPendingReuseCandidateLocked(
+    directoryKey: String,
+    token: Any,
+    active: File,
+    metadata: VideoMetadata,
+  ) {
+    pendingCandidateTokensByDirectory[directoryKey] = token
+    preparedPendingToken = token
+    pendingSnapshotsByDirectory[directoryKey] = PendingValidationSnapshot(
+      token = token,
+      pendingLength = active.length(),
+      pendingLastModified = active.lastModified(),
+      pendingStat = statFilePrecise(active.path),
+      metadata = metadata,
+      validator = validator,
+    )
+  }
+
   private fun publishPendingCandidateLocked(
     directoryKey: String,
     token: Any,
@@ -389,13 +565,74 @@ class VideoWallpaperRepository(
   ) {
     pendingCandidateTokensByDirectory[directoryKey] = token
     preparedPendingToken = token
+    val stat = statFilePrecise(destination.path)
     pendingSnapshotsByDirectory[directoryKey] = PendingValidationSnapshot(
       token = token,
       pendingLength = destination.length(),
       pendingLastModified = destination.lastModified(),
+      pendingStat = stat,
       metadata = metadata,
       validator = validator,
     )
+    if (fileSystem === DefaultVideoFileSystem && validator === DEFAULT_VALIDATOR && stat != null) {
+      writePersistedPendingMetadataLocked(stat, metadata)
+    }
+  }
+
+  private fun writePersistedPendingMetadataLocked(stat: PreciseFileStat, metadata: VideoMetadata) {
+    runCatching {
+      val payload = "${stat.dev}|${stat.ino}|${stat.size}|${stat.mtimeSec}|${stat.mtimeNsec}|" +
+        "${stat.ctimeSec}|${stat.ctimeNsec}|" +
+        "${metadata.mimeType}|${metadata.width}|${metadata.height}|${metadata.rotationDegrees}|${metadata.durationMillis}"
+      // Use tempFilePrefix() ("file.mp4.") so cleanupTemporaryFilesLocked sweeps orphans after crashes.
+      val temp = File(storageDirectory, "${tempFilePrefix()}meta.${java.util.UUID.randomUUID()}$TEMP_FILE_SUFFIX")
+      try {
+        FileOutputStream(temp).use { out ->
+          out.write(payload.toByteArray(StandardCharsets.UTF_8))
+        }
+        if (!temp.renameTo(pendingMetadataFile)) {
+          temp.delete()
+        }
+        Unit
+      } catch (_: Throwable) {
+        temp.delete()
+        Unit
+      }
+    }
+  }
+
+  private fun readPersistedPendingMetadataLocked(
+    pending: File,
+    pendingStat: PreciseFileStat?,
+  ): VideoMetadata? {
+    if (pendingStat == null || !pending.isFile || !pendingMetadataFile.isFile) return null
+    return runCatching {
+      val parts = pendingMetadataFile.readText(StandardCharsets.UTF_8).trim().split('|')
+      if (parts.size != 12) return@runCatching null
+      val dev = parts[0].toLongOrNull() ?: return@runCatching null
+      val ino = parts[1].toLongOrNull() ?: return@runCatching null
+      val size = parts[2].toLongOrNull() ?: return@runCatching null
+      val mtimeSec = parts[3].toLongOrNull() ?: return@runCatching null
+      val mtimeNsec = parts[4].toLongOrNull() ?: return@runCatching null
+      val ctimeSec = parts[5].toLongOrNull() ?: return@runCatching null
+      val ctimeNsec = parts[6].toLongOrNull() ?: return@runCatching null
+      if (dev != pendingStat.dev ||
+        ino != pendingStat.ino ||
+        size != pendingStat.size ||
+        mtimeSec != pendingStat.mtimeSec ||
+        mtimeNsec != pendingStat.mtimeNsec ||
+        ctimeSec != pendingStat.ctimeSec ||
+        ctimeNsec != pendingStat.ctimeNsec
+      ) {
+        return@runCatching null
+      }
+      val mimeType = parts[7].takeIf { it.startsWith("video/") } ?: return@runCatching null
+      val width = parts[8].toIntOrNull()?.takeIf { it > 0 } ?: return@runCatching null
+      val height = parts[9].toIntOrNull()?.takeIf { it > 0 } ?: return@runCatching null
+      val rotation = parts[10].toIntOrNull() ?: return@runCatching null
+      val duration = parts[11].toLongOrNull()?.takeIf { it > 0L } ?: return@runCatching null
+      VideoMetadata(mimeType, width, height, rotation, duration)
+    }.getOrNull()
   }
 
   private fun matchCachedFingerprintLocked(
@@ -407,7 +644,7 @@ class VideoWallpaperRepository(
       return null
     }
     // O(1) Os.stat fast path: when device, inode, size, and nanosecond mtime all match on both
-    // source and destination, skip canonicalPath resolution and the 128 KiB disk hash read.
+    // source and destination, skip canonicalPath resolution and disk hash reads.
     if (cached.sourceStat != null && cached.targetStat != null && source.path == cached.sourceRawPath) {
       val currentSourceStat = statFilePrecise(source.path)
       if (currentSourceStat == cached.sourceStat) {
@@ -434,18 +671,20 @@ class VideoWallpaperRepository(
     if (destination.length() != cached.targetLength || destination.lastModified() != cached.targetLastModified) {
       return null
     }
+    val expectedHash = cached.sampledHashHex ?: return null
     val sampledHash = computeSampledSha256(source) ?: return null
-    return if (sampledHash == cached.sampledHashHex) cached.metadata else null
+    return if (sampledHash == expectedHash) cached.metadata else null
   }
 
   private fun snapshotSourceFile(source: File): SourceFileSnapshot? {
     if (!source.isFile) return null
     val length = source.length()
     if (length <= 0L) return null
+    val stat = statFilePrecise(source.path)
+    // When nanosecond Os.stat identity is available, avoid the 192 KiB pre-copy disk read.
+    val sampledHash = if (stat != null) null else (computeSampledSha256(source) ?: return null)
     val canonicalPath = runCatching { source.canonicalPath }.getOrElse { source.absolutePath }
     val lastModified = source.lastModified()
-    val sampledHash = computeSampledSha256(source) ?: return null
-    val stat = statFilePrecise(source.path)
     return SourceFileSnapshot(
       rawPath = source.path,
       canonicalPath = canonicalPath,
@@ -512,11 +751,11 @@ class VideoWallpaperRepository(
     }
   }
 
-  /** Restores the old generation while pending exists, or keeps the committed mode after rename. */
+  /** Restores the old generation while pending/reuse exists, or keeps the committed mode after commit. */
   private fun recoverPromotionLocked(allowCommittedJournalRead: Boolean = false) {
     if (!promotionJournalFile.isFile) return
 
-    if (!pendingFile.exists()) {
+    if (!pendingFile.exists() && !pendingReuseFile.exists()) {
       val journalCleared = runCatching { fileSystem.delete(promotionJournalFile) }.getOrDefault(false)
       if (!journalCleared && !allowCommittedJournalRead) {
         throw IOException("Unable to clear the committed video promotion journal.")
@@ -585,6 +824,12 @@ class VideoWallpaperRepository(
   private val promotionJournalFile: File
     get() = File(storageDirectory, PROMOTION_JOURNAL_FILE_NAME)
 
+  private val pendingMetadataFile: File
+    get() = File(storageDirectory, PENDING_METADATA_FILE_NAME)
+
+  internal val pendingReuseFile: File
+    get() = File(storageDirectory, PENDING_REUSE_FILE_NAME)
+
   private fun File.isSameFileAs(other: File): Boolean {
     val sourcePath = runCatching { canonicalFile }.getOrElse { absoluteFile }
     val destinationPath = runCatching { other.canonicalFile }.getOrElse { other.absoluteFile }
@@ -597,6 +842,8 @@ class VideoWallpaperRepository(
     val size: Long,
     val mtimeSec: Long,
     val mtimeNsec: Long,
+    val ctimeSec: Long,
+    val ctimeNsec: Long,
   )
 
   private data class SourceFileSnapshot(
@@ -604,7 +851,7 @@ class VideoWallpaperRepository(
     val canonicalPath: String,
     val length: Long,
     val lastModified: Long,
-    val sampledHashHex: String,
+    val sampledHashHex: String?,
     val stat: PreciseFileStat?,
   )
 
@@ -613,7 +860,7 @@ class VideoWallpaperRepository(
     val sourceCanonicalPath: String,
     val sourceLength: Long,
     val sourceLastModified: Long,
-    val sampledHashHex: String,
+    val sampledHashHex: String?,
     val sourceStat: PreciseFileStat?,
     val targetLength: Long,
     val targetLastModified: Long,
@@ -626,6 +873,7 @@ class VideoWallpaperRepository(
     val token: Any,
     val pendingLength: Long,
     val pendingLastModified: Long,
+    val pendingStat: PreciseFileStat?,
     val metadata: VideoMetadata,
     val validator: VideoFileValidator,
   )
@@ -636,6 +884,8 @@ class VideoWallpaperRepository(
 
     private const val ACTIVE_SCALE_MODE_FILE_NAME = "file.mp4.scale-mode"
     private const val PROMOTION_JOURNAL_FILE_NAME = "file.mp4.promotion-journal"
+    private const val PENDING_METADATA_FILE_NAME = "pending.mp4.meta"
+    internal const val PENDING_REUSE_FILE_NAME = "file.mp4.pending_reuse"
     private const val SCALE_MODE_ABSENT = "ABSENT"
     private const val TEMP_FILE_SUFFIX = ".tmp"
     private const val FINGERPRINT_SAMPLE_BYTES = 64 * 1024
@@ -663,12 +913,15 @@ class VideoWallpaperRepository(
       return try {
         val st = Os.stat(path)
         val mt = st.st_mtim
-        if (st.st_size <= 0L || mt.tv_nsec == 0L) null else PreciseFileStat(
+        val ct = st.st_ctim
+        if (st.st_size <= 0L || (mt.tv_nsec == 0L && ct.tv_nsec == 0L)) null else PreciseFileStat(
           dev = st.st_dev,
           ino = st.st_ino,
           size = st.st_size,
           mtimeSec = mt.tv_sec,
           mtimeNsec = mt.tv_nsec,
+          ctimeSec = ct.tv_sec,
+          ctimeNsec = ct.tv_nsec,
         )
       } catch (_: Throwable) {
         null
@@ -693,7 +946,7 @@ class VideoWallpaperRepository(
       return bytesToHex(digest.digest())
     }
 
-    private fun computeSampledSha256(file: File): String? {
+    internal fun computeSampledSha256(file: File): String? {
       return runCatching {
         val digest = MessageDigest.getInstance("SHA-256")
         RandomAccessFile(file, "r").use { raf ->
@@ -702,9 +955,11 @@ class VideoWallpaperRepository(
             digest.update(((length ushr shift) and 0xFFL).toByte())
           }
           val buffer = ByteArray(FINGERPRINT_SAMPLE_BYTES)
-          if (length <= FINGERPRINT_SAMPLE_BYTES * 2L) {
+          if (length <= FINGERPRINT_SAMPLE_BYTES * 3L) {
             updateDigest(raf, digest, buffer, length)
           } else {
+            updateDigest(raf, digest, buffer, FINGERPRINT_SAMPLE_BYTES.toLong())
+            raf.seek((length - FINGERPRINT_SAMPLE_BYTES) / 2L)
             updateDigest(raf, digest, buffer, FINGERPRINT_SAMPLE_BYTES.toLong())
             raf.seek(length - FINGERPRINT_SAMPLE_BYTES)
             updateDigest(raf, digest, buffer, FINGERPRINT_SAMPLE_BYTES.toLong())

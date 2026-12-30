@@ -13,7 +13,18 @@ internal object DownloadSourceMaterializer {
       return source.use { opened ->
         createTemporaryFile().also { file ->
           temporaryFile = file
-          file.outputStream().use { output -> opened.input.copyTo(output, bufferSize = BUFFER_SIZE) }
+          val buffer = IoBufferPool.acquire()
+          try {
+            file.outputStream().use { output ->
+              while (true) {
+                val read = opened.input.read(buffer)
+                if (read < 0) break
+                if (read > 0) output.write(buffer, 0, read)
+              }
+            }
+          } finally {
+            IoBufferPool.release(buffer)
+          }
         }
       }
     } catch (error: Throwable) {
@@ -21,6 +32,4 @@ internal object DownloadSourceMaterializer {
       throw error
     }
   }
-
-  private const val BUFFER_SIZE = 128 * 1024
 }

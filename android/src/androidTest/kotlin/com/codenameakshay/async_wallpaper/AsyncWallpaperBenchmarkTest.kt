@@ -1,5 +1,6 @@
 package com.codenameakshay.async_wallpaper
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -13,6 +14,9 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.util.Base64
 import android.util.Log
 import android.view.Surface
@@ -62,6 +66,7 @@ class AsyncWallpaperBenchmarkTest {
   private lateinit var jpeg12MpExif90Files: List<File>
   private lateinit var jpeg4kFiles: List<File>
   private lateinit var jpegExactDisplayFiles: List<File>
+  private lateinit var pngExactDisplayFiles: List<File>
   private lateinit var jpeg4kBytes: ByteArray
   private lateinit var texture2048File: File
   private lateinit var sampleMp4File: File
@@ -94,19 +99,29 @@ class AsyncWallpaperBenchmarkTest {
   """.trimIndent()
 
   private val largeShader16Kb: String by lazy {
+    buildLargeShader16Kb(variant = null)
+  }
+
+  private val uniqueShaders16Kb: List<String> by lazy {
+    (0 until 10).map { idx -> buildLargeShader16Kb(variant = idx) }
+  }
+
+  private fun buildLargeShader16Kb(variant: Int?): String {
+    val prefix = if (variant == null) "helper" else "helper_u${variant}"
+    val headerTag = if (variant == null) "shader benchmark" else "unique shader benchmark variant $variant"
     val sb = StringBuilder(17000)
     sb.append("precision mediump float;\n")
     sb.append("uniform float u_time;\nuniform vec2 u_resolution;\nvarying vec2 v_uv;\n")
-    sb.append("// Header comment block for shader benchmark\n")
+    sb.append("// Header comment block for $headerTag\n")
     for (i in 0 until 240) {
-      sb.append("/* block comment $i */ float helper_$i(float x) { return sin(x * ${(i % 7) + 1}.0) * 0.001; }\n")
+      sb.append("/* block comment $i */ float ${prefix}_$i(float x) { return sin(x * ${(i % 7) + 1}.0) * 0.001; }\n")
     }
     sb.append("void main() {\n  float acc = 0.0;\n")
     for (i in 0 until 40) {
-      sb.append("  acc += helper_$i(u_time + v_uv.x);\n")
+      sb.append("  acc += ${prefix}_$i(u_time + v_uv.x);\n")
     }
     sb.append("  gl_FragColor = vec4(v_uv.x + acc, v_uv.y, 0.5, 1.0);\n}\n")
-    sb.toString()
+    return sb.toString()
   }
 
   @Before
@@ -121,7 +136,7 @@ class AsyncWallpaperBenchmarkTest {
     Log.i(TAG, "Device display canvas: ${displayW}x${displayH}, SDK=${android.os.Build.VERSION.SDK_INT}")
 
     // Create deterministic realistic photographic-like gradient+noise images
-    jpeg12MpExif90Files = (0 until 4).map { idx ->
+    jpeg12MpExif90Files = (0 until 6).map { idx ->
       val file = File(benchDir, "photo_12mp_exif90_$idx.jpg")
       generateJpeg(file, 4000, 3000, seed = idx + 1, quality = 90)
       ExifInterface(file.absolutePath).apply {
@@ -137,9 +152,15 @@ class AsyncWallpaperBenchmarkTest {
       file
     }
 
-    jpegExactDisplayFiles = (0 until 4).map { idx ->
+    jpegExactDisplayFiles = (0 until 12).map { idx ->
       val file = File(benchDir, "wallpaper_exact_$idx.jpg")
       generateJpeg(file, displayW, displayH, seed = 200 + idx, quality = 92)
+      file
+    }
+
+    pngExactDisplayFiles = (0 until 3).map { idx ->
+      val file = File(benchDir, "wallpaper_exact_$idx.png")
+      generatePng(file, displayW, displayH, seed = 250 + idx)
       file
     }
 
@@ -276,6 +297,54 @@ class AsyncWallpaperBenchmarkTest {
       assertEquals(OperationStatusData.APPLIED, res.status)
     }
 
+    // 4e2. Warm / repeat apply of the exact same wallpaper with target = BOTH
+    val warmBothReq = StaticWallpaperRequestData(
+      source = WallpaperSourceData(
+        kind = WallpaperSourceKindData.FILE_PATH,
+        filePath = jpegExactDisplayFiles[3].absolutePath,
+      ),
+      target = WallpaperTargetData.BOTH,
+      scaleMode = WallpaperScaleModeData.CENTER_CROP,
+      strategy = WallpaperApplyStrategyData.DIRECT,
+    )
+    assertEquals(OperationStatusData.APPLIED, engine.applyDirect(warmBothReq).status)
+    results["static_apply_same_wallpaper_both_warm"] = measure(iterations = 10, warmup = 1) {
+      val res = engine.applyDirect(warmBothReq)
+      assertEquals(OperationStatusData.APPLIED, res.status)
+    }
+
+    // 4e3. Cold unique opaque exact-display-size PNGs to HOME
+    results["static_apply_exact_png_home_cold"] = measure(iterations = 3, warmup = 0) { i ->
+      val res = engine.applyDirect(
+        StaticWallpaperRequestData(
+          source = WallpaperSourceData(
+            kind = WallpaperSourceKindData.FILE_PATH,
+            filePath = pngExactDisplayFiles[i].absolutePath,
+          ),
+          target = WallpaperTargetData.HOME,
+          scaleMode = WallpaperScaleModeData.CENTER_CROP,
+          strategy = WallpaperApplyStrategyData.DIRECT,
+        ),
+      )
+      assertEquals(OperationStatusData.APPLIED, res.status)
+    }
+
+    // 4e4. Warm / repeat apply of the exact same 4K BYTES payload to HOME
+    val warmBytesReq = StaticWallpaperRequestData(
+      source = WallpaperSourceData(
+        kind = WallpaperSourceKindData.BYTES,
+        bytes = jpeg4kBytes,
+      ),
+      target = WallpaperTargetData.HOME,
+      scaleMode = WallpaperScaleModeData.CENTER_CROP,
+      strategy = WallpaperApplyStrategyData.DIRECT,
+    )
+    assertEquals(OperationStatusData.APPLIED, engine.applyDirect(warmBytesReq).status)
+    results["static_apply_4k_bytes_repeat_warm"] = measure(iterations = 10, warmup = 1) {
+      val res = engine.applyDirect(warmBytesReq)
+      assertEquals(OperationStatusData.APPLIED, res.status)
+    }
+
     // 4f. Warm Home -> Lock apply of same 12MP wallpaper (second target for same source)
     val homeThenLockFile = jpeg12MpExif90Files[3].absolutePath
     assertEquals(
@@ -301,14 +370,103 @@ class AsyncWallpaperBenchmarkTest {
       assertEquals(OperationStatusData.APPLIED, res.status)
     }
 
+    // 4g. Apply 12MP EXIF-90 to HOME, evict RAM caches (TRIM_MEMORY_UI_HIDDEN), then apply to LOCK
+    val trimHomeToLockFile = jpeg12MpExif90Files[4].absolutePath
+    assertEquals(
+      OperationStatusData.APPLIED,
+      engine.applyDirect(
+        StaticWallpaperRequestData(
+          source = WallpaperSourceData(kind = WallpaperSourceKindData.FILE_PATH, filePath = trimHomeToLockFile),
+          target = WallpaperTargetData.HOME,
+          scaleMode = WallpaperScaleModeData.CENTER_CROP,
+          strategy = WallpaperApplyStrategyData.DIRECT,
+        ),
+      ).status,
+    )
+    WallpaperFastCache.evictMemoryCaches()
+    results["static_apply_after_ui_hidden_trim_12mp"] = measureOnce {
+      val res = engine.applyDirect(
+        StaticWallpaperRequestData(
+          source = WallpaperSourceData(kind = WallpaperSourceKindData.FILE_PATH, filePath = trimHomeToLockFile),
+          target = WallpaperTargetData.LOCK,
+          scaleMode = WallpaperScaleModeData.CENTER_CROP,
+          strategy = WallpaperApplyStrategyData.DIRECT,
+        ),
+      )
+      assertEquals(OperationStatusData.APPLIED, res.status)
+    }
+
+    // 4h. Prewarm a fresh 12MP EXIF-90 file, then measure cold tap-to-apply + idempotent warm prewarm hit
+    val prewarm12MpReq = StaticWallpaperRequestData(
+      source = WallpaperSourceData(
+        kind = WallpaperSourceKindData.FILE_PATH,
+        filePath = jpeg12MpExif90Files[5].absolutePath,
+      ),
+      target = WallpaperTargetData.HOME,
+      scaleMode = WallpaperScaleModeData.CENTER_CROP,
+      strategy = WallpaperApplyStrategyData.DIRECT,
+    )
+    assertTrue(engine.prewarm(prewarm12MpReq))
+    results["static_prewarm_12mp_then_apply_cold"] = measureOnce {
+      val res = engine.applyDirect(prewarm12MpReq)
+      assertEquals(OperationStatusData.APPLIED, res.status)
+    }
+    results["static_prewarm_12mp_warm_hit"] = measure(iterations = 20, warmup = 2) {
+      assertTrue(engine.prewarm(prewarm12MpReq))
+    }
+
+    // 4i. Warm / repeat apply of a real MediaStore CONTENT_URI (exercises Os.fstat Fast Path 0)
+    val contentUri = insertBenchMediaStoreImage(
+      jpegExactDisplayFiles[0].readBytes(),
+      "bench_content_uri_warm.jpg",
+    )
+    try {
+      val uri = requireNotNull(contentUri) { "Failed to insert MediaStore benchmark image" }
+      val contentUriReq = StaticWallpaperRequestData(
+        source = WallpaperSourceData(
+          kind = WallpaperSourceKindData.CONTENT_URI,
+          contentUri = uri.toString(),
+        ),
+        target = WallpaperTargetData.HOME,
+        scaleMode = WallpaperScaleModeData.CENTER_CROP,
+        strategy = WallpaperApplyStrategyData.DIRECT,
+      )
+      assertEquals(OperationStatusData.APPLIED, engine.applyDirect(contentUriReq).status)
+      results["static_apply_content_uri_warm"] = measure(iterations = 10, warmup = 1) {
+        val res = engine.applyDirect(contentUriReq)
+        assertEquals(OperationStatusData.APPLIED, res.status)
+      }
+    } finally {
+      if (contentUri != null) {
+        runCatching { context.contentResolver.delete(contentUri, null, null) }
+      }
+    }
+
     // 5. Real local HTTPS server benchmarks (download + MediaStore, early non-image reject, URL apply cold/warm)
     val htmlBytes = ByteArray(4 * 1024 * 1024) { 'A'.code.toByte() }
     val routes = mapOf(
-      "/wallpaper.jpg" to Pair("image/jpeg", jpeg4kBytes),
-      "/not-an-image.html" to Pair("text/html", htmlBytes),
-      "/url-apply-0.jpg" to Pair("image/jpeg", jpeg4kFiles[0].readBytes()),
-      "/url-apply-1.jpg" to Pair("image/jpeg", jpeg4kFiles[1].readBytes()),
-      "/url-apply-2.jpg" to Pair("image/jpeg", jpeg4kFiles[2].readBytes()),
+      "/wallpaper.jpg" to BenchRoute("image/jpeg", jpeg4kBytes),
+      "/not-an-image.html" to BenchRoute("text/html", htmlBytes),
+      "/url-apply-0.jpg" to BenchRoute(
+        "image/jpeg",
+        jpeg4kFiles[0].readBytes(),
+        mapOf("Cache-Control" to "public, max-age=60"),
+      ),
+      "/url-apply-1.jpg" to BenchRoute(
+        "image/jpeg",
+        jpeg4kFiles[1].readBytes(),
+        mapOf("Cache-Control" to "public, max-age=60"),
+      ),
+      "/url-apply-2.jpg" to BenchRoute(
+        "image/jpeg",
+        jpeg4kFiles[2].readBytes(),
+        mapOf("Cache-Control" to "public, max-age=60"),
+      ),
+      "/cached-4k.jpg" to BenchRoute(
+        "image/jpeg",
+        jpeg4kFiles[3].readBytes(),
+        mapOf("Cache-Control" to "public, max-age=3600"),
+      ),
     )
     LocalHttpsBenchServer(routes).use { server ->
       val pigeonNet = PigeonApiImpl(context)
@@ -356,6 +514,43 @@ class AsyncWallpaperBenchmarkTest {
           )
           assertEquals(OperationStatusData.APPLIED, res.status)
         }
+
+        val cachedUrlHomeReq = StaticWallpaperRequestData(
+          source = WallpaperSourceData(
+            kind = WallpaperSourceKindData.URL,
+            url = "${server.baseUrl}/cached-4k.jpg",
+          ),
+          target = WallpaperTargetData.HOME,
+          scaleMode = WallpaperScaleModeData.CENTER_CROP,
+          strategy = WallpaperApplyStrategyData.DIRECT,
+        )
+        assertEquals(OperationStatusData.APPLIED, engine.applyDirect(cachedUrlHomeReq).status)
+        results["static_apply_url_cached_repeat_warm"] = measure(iterations = 10, warmup = 1) {
+          val res = engine.applyDirect(cachedUrlHomeReq)
+          assertEquals(OperationStatusData.APPLIED, res.status)
+        }
+
+        results["static_apply_url_cached_home_to_lock_warm"] = measureOnce {
+          val res = engine.applyDirect(
+            StaticWallpaperRequestData(
+              source = WallpaperSourceData(
+                kind = WallpaperSourceKindData.URL,
+                url = "${server.baseUrl}/cached-4k.jpg",
+              ),
+              target = WallpaperTargetData.LOCK,
+              scaleMode = WallpaperScaleModeData.CENTER_CROP,
+              strategy = WallpaperApplyStrategyData.DIRECT,
+            ),
+          )
+          assertEquals(OperationStatusData.APPLIED, res.status)
+        }
+
+        results["download_cached_url_mediastore_4k"] = measure(iterations = 3, warmup = 0) {
+          val ok = awaitPigeon<Boolean> { cb ->
+            pigeonNet.downloadWallpaper("${server.baseUrl}/cached-4k.jpg", cb)
+          }
+          assertTrue(ok)
+        }
       } finally {
         pigeonNet.shutdown()
       }
@@ -377,10 +572,22 @@ class AsyncWallpaperBenchmarkTest {
       sampleMp4File.inputStream().use { input -> videoRepo.preparePending(input) }
       videoRepo.promotePending(VideoWallpaperScaleMode.CENTER_CROP)
     }
+    videoDir.listFiles()?.forEach { it.delete() }
+    videoRepo.preparePending(largeMp4File)
+    results["video_prepare_active_reapply_10mb"] = measureWithSetup(
+      iterations = 3,
+      warmup = 0,
+      setup = { videoRepo.promotePending(VideoWallpaperScaleMode.CENTER_CROP) },
+      block = { videoRepo.preparePending(largeMp4File) },
+    )
 
     // 7. OpenGL Live Wallpaper: static validation, driver check, texture upload, 100-frame render, store
     results["opengl_shader_static_validate_16kb_cold"] = measureOnce {
       val r = ShaderProgramValidator.validate(largeShader16Kb, emptyList(), 30L, true)
+      assertTrue(r is ShaderProgramValidator.Result.Valid)
+    }
+    results["opengl_shader_static_validate_16kb_cold_unique"] = measure(iterations = 10, warmup = 0) { i ->
+      val r = ShaderProgramValidator.validate(uniqueShaders16Kb[i], emptyList(), 30L, true)
       assertTrue(r is ShaderProgramValidator.Result.Valid)
     }
     results["opengl_shader_static_validate_16kb_warm"] = measure(iterations = 100, warmup = 5) {
@@ -486,6 +693,10 @@ class AsyncWallpaperBenchmarkTest {
       val res = rotEngine.startRotation(rotationConfig)
       assertEquals(RotationStartResult.STARTED, res)
     }
+    results["rotation_start_12_wallpapers_repeat_restart"] = measure(iterations = 3, warmup = 1) {
+      val res = rotEngine.startRotation(rotationConfig)
+      assertEquals(RotationStartResult.STARTED, res)
+    }
     results["rotation_rotate_now"] = measure(iterations = 5, warmup = 1) {
       assertTrue(rotEngine.applyNextWallpaper())
     }
@@ -495,7 +706,51 @@ class AsyncWallpaperBenchmarkTest {
     }
     WallpaperRotationRunner.stop(context)
 
-    // 9. Daily Schedule: 24 entries + fail-fast + nextSwitchMs (100 entries) + status
+    val exactSizeRotationSources = (0 until 12).map { idx ->
+      RotationSourceData(
+        source = jpegExactDisplayFiles[idx].absolutePath,
+        sourceType = RotationSourceTypeData.FILE,
+      )
+    }
+    val exactSizeRotationConfig = WallpaperRotationConfigData(
+      sources = exactSizeRotationSources,
+      target = WallpaperTargetData.HOME,
+      intervalMinutes = 60,
+      enableIntervalTrigger = true,
+      enableChargingTrigger = false,
+      enableTimeOfDayTrigger = false,
+      activeHoursStart = 0,
+      activeHoursEnd = 23,
+      orderType = RotationOrderData.SEQUENTIAL,
+    )
+    results["rotation_start_12_wallpapers_exact_size"] = measure(iterations = 2, warmup = 0) {
+      val res = rotEngine.startRotation(exactSizeRotationConfig)
+      assertEquals(RotationStartResult.STARTED, res)
+    }
+    WallpaperRotationRunner.stop(context)
+
+    val scheduleTimeZones = arrayOf(
+      TimeZone.getTimeZone("Asia/Kolkata"),
+      TimeZone.getTimeZone("America/New_York"),
+      TimeZone.getTimeZone("UTC"),
+      TimeZone.getTimeZone("Europe/London"),
+    )
+    val scheduleBaseMs = 1_760_000_000_000L
+    results["rotation_schedule_math_1000_calls"] = measure(iterations = 10, warmup = 2) {
+      var acc = 0L
+      for (i in 0 until 1000) {
+        val tz = scheduleTimeZones[i % scheduleTimeZones.size]
+        acc += WallpaperRotationScheduleMath.nextStartOfWindowMillis(
+          startHour = i % 24,
+          nowMillis = scheduleBaseMs + i * 900_000L,
+          timeZone = tz,
+          strictlyAfterNow = (i and 1) == 0,
+        )
+      }
+      assertTrue(acc > 0L)
+    }
+
+    // 9. Daily Schedule: 24 entries + applyCurrent warm + fail-fast + nextSwitchMs (100 entries) + ownerIndexAt + status
     val dailyEntries = (0 until 24).map { hour ->
       DailyScheduleEntryData(
         minuteOfDay = (hour * 60).toLong(),
@@ -516,6 +771,13 @@ class AsyncWallpaperBenchmarkTest {
     results["daily_schedule_get_status_24_entries"] = measure(iterations = 50, warmup = 5) {
       val st = DailyScheduleRunner.status(context)
       assertEquals(WallpaperScheduleModeData.DAILY_SCHEDULE, st.mode)
+    }
+    results["daily_schedule_apply_current_warm"] = measure(iterations = 20, warmup = 2) {
+      val res = DailyScheduleRunner.applyCurrent(context)
+      assertTrue(
+        res.outcome == DailyScheduleApplyOutcomeData.ALREADY_CURRENT ||
+          res.outcome == DailyScheduleApplyOutcomeData.APPLIED,
+      )
     }
     // Fail-fast: entry #0 missing, entries #1..23 are valid 4K files
     val failingDailyEntries = listOf(
@@ -538,7 +800,7 @@ class AsyncWallpaperBenchmarkTest {
     }
     DailyScheduleRunner.stop(context)
 
-    // 9b. DailyScheduleMath.nextSwitchMs with 100 entries x 100 calls
+    // 9b. DailyScheduleMath.nextSwitchMs with 100 entries x 100 calls + ownerIndexAt x 10,000 calls
     val hundredMinutes = (0 until 100).map { it * 14 }
     val utcPlus530 = TimeZone.getTimeZone("Asia/Kolkata")
     val nyTz = TimeZone.getTimeZone("America/New_York")
@@ -550,6 +812,14 @@ class AsyncWallpaperBenchmarkTest {
         acc += DailyScheduleMath.nextSwitchMs(hundredMinutes, baseEpochMs + i * 37_000L, tz) ?: 0L
       }
       assertTrue(acc > 0L)
+    }
+    results["daily_schedule_math_owner_10000_calls"] = measure(iterations = 10, warmup = 2) {
+      var acc = 0L
+      for (i in 0 until 10_000) {
+        val tz = if ((i and 1) == 0) utcPlus530 else nyTz
+        acc += DailyScheduleMath.ownerIndexAt(hundredMinutes, baseEpochMs + i * 37_000L, tz)
+      }
+      assertTrue(acc >= 0L)
     }
 
     // 10. PigeonApiImpl.getLiveWallpaperScreens
@@ -585,9 +855,47 @@ class AsyncWallpaperBenchmarkTest {
     }
     sb.append("====================================================================\n")
     Log.i(TAG, sb.toString())
-    Log.i(TAG, "BENCHMARK_SUMMARY_JSON=$json")
     println(sb.toString())
-    println("BENCHMARK_SUMMARY_JSON=$json")
+    val jsonStr = json.toString()
+    val chunkSize = 2800
+    val chunkCount = (jsonStr.length + chunkSize - 1) / chunkSize
+    Log.i(TAG, "BENCHMARK_SUMMARY_JSON_CHUNKS=$chunkCount")
+    println("BENCHMARK_SUMMARY_JSON_CHUNKS=$chunkCount")
+    for (idx in 0 until chunkCount) {
+      val start = idx * chunkSize
+      val end = minOf(start + chunkSize, jsonStr.length)
+      val chunk = jsonStr.substring(start, end)
+      Log.i(TAG, "BENCHMARK_SUMMARY_JSON_CHUNK_$idx=$chunk")
+      println("BENCHMARK_SUMMARY_JSON_CHUNK_$idx=$chunk")
+    }
+    Log.i(TAG, "BENCHMARK_SUMMARY_JSON=$jsonStr")
+    println("BENCHMARK_SUMMARY_JSON=$jsonStr")
+  }
+
+  private fun insertBenchMediaStoreImage(jpegBytes: ByteArray, displayName: String): Uri? {
+    val values = ContentValues().apply {
+      put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+      put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        put(MediaStore.Images.Media.IS_PENDING, 1)
+      }
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+    return try {
+      resolver.openOutputStream(uri)?.use { out ->
+        out.write(jpegBytes)
+        out.flush()
+      } ?: throw IllegalStateException("Unable to open MediaStore output stream")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val ready = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+        resolver.update(uri, ready, null, null)
+      }
+      uri
+    } catch (t: Throwable) {
+      runCatching { resolver.delete(uri, null, null) }
+      throw t
+    }
   }
 
   private data class BenchStats(val minUs: Double, val medianUs: Double, val meanUs: Double)
@@ -613,6 +921,29 @@ class AsyncWallpaperBenchmarkTest {
     return BenchStats(samples.first(), median, mean)
   }
 
+  private fun measureWithSetup(
+    iterations: Int,
+    warmup: Int,
+    setup: (Int) -> Unit,
+    block: (Int) -> Unit,
+  ): BenchStats {
+    repeat(warmup) {
+      setup(it)
+      block(it)
+    }
+    val samples = DoubleArray(iterations)
+    for (i in 0 until iterations) {
+      setup(i)
+      val start = System.nanoTime()
+      block(i)
+      samples[i] = (System.nanoTime() - start) / 1000.0
+    }
+    samples.sort()
+    val median = samples[samples.size / 2]
+    val mean = samples.average()
+    return BenchStats(samples.first(), median, mean)
+  }
+
   private fun <T> awaitPigeon(invoke: ((Result<T>) -> Unit) -> Unit): T {
     val latch = CountDownLatch(1)
     val ref = AtomicReference<Result<T>>()
@@ -625,6 +956,21 @@ class AsyncWallpaperBenchmarkTest {
   }
 
   private fun generateJpeg(file: File, width: Int, height: Int, seed: Int, quality: Int) {
+    generateImage(file, width, height, seed, Bitmap.CompressFormat.JPEG, quality)
+  }
+
+  private fun generatePng(file: File, width: Int, height: Int, seed: Int) {
+    generateImage(file, width, height, seed, Bitmap.CompressFormat.PNG, 100)
+  }
+
+  private fun generateImage(
+    file: File,
+    width: Int,
+    height: Int,
+    seed: Int,
+    format: Bitmap.CompressFormat,
+    quality: Int,
+  ) {
     val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     try {
       val canvas = Canvas(bmp)
@@ -634,15 +980,16 @@ class AsyncWallpaperBenchmarkTest {
         shader = LinearGradient(0f, 0f, width.toFloat(), height.toFloat(), c1, c2, Shader.TileMode.CLAMP)
       }
       canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
-      // Draw geometric bands so JPEG compression does realistic work
+      // Draw geometric bands so compression does realistic work
       val accent = Paint().apply { color = Color.argb(180, (seed * 29) % 255, 220, 140) }
       for (i in 0 until 24) {
         val x = ((i * 173 + seed * 31) % width).toFloat()
         val y = ((i * 251 + seed * 17) % height).toFloat()
         canvas.drawCircle(x, y, (width * 0.08f), accent)
       }
+      bmp.setHasAlpha(false)
       FileOutputStream(file).buffered(64 * 1024).use { out ->
-        assertTrue(bmp.compress(Bitmap.CompressFormat.JPEG, quality, out))
+        assertTrue(bmp.compress(format, quality, out))
       }
     } finally {
       bmp.recycle()
@@ -741,8 +1088,14 @@ class AsyncWallpaperBenchmarkTest {
     }
   }
 
+  private class BenchRoute(
+    val contentType: String,
+    val body: ByteArray,
+    val headers: Map<String, String> = emptyMap(),
+  )
+
   private class LocalHttpsBenchServer(
-    private val routes: Map<String, Pair<String, ByteArray>>,
+    private val routes: Map<String, BenchRoute>,
   ) : AutoCloseable {
     private val prevFactory = HttpsURLConnection.getDefaultSSLSocketFactory()
     private val prevVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
@@ -812,13 +1165,16 @@ class AsyncWallpaperBenchmarkTest {
             output.flush()
             break
           }
-          val (mime, body) = entry
           val connHeader = if (closeRequested) "close" else "keep-alive"
-          val cacheHeader = if (path.startsWith("/url-apply-")) "Cache-Control: public, max-age=60\r\n" else ""
-          val headers = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${body.size}\r\n${cacheHeader}Connection: $connHeader\r\n\r\n"
+          val extraHeaders = buildString {
+            for ((headerName, headerValue) in entry.headers) {
+              append(headerName).append(": ").append(headerValue).append("\r\n")
+            }
+          }
+          val headers = "HTTP/1.1 200 OK\r\nContent-Type: ${entry.contentType}\r\nContent-Length: ${entry.body.size}\r\n${extraHeaders}Connection: $connHeader\r\n\r\n"
           try {
             output.write(headers.toByteArray(Charsets.US_ASCII))
-            output.write(body)
+            output.write(entry.body)
             output.flush()
           } catch (_: Exception) {
             break

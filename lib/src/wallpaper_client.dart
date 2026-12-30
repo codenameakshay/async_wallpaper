@@ -315,7 +315,8 @@ OpenGlWallpaperRequestData openGlWallpaperRequestToData(
   );
 }
 
-StaticWallpaperRequestData _staticWallpaperRequestToWireData(
+/// Package-internal zero-copy wire converter for [StaticWallpaperRequest].
+StaticWallpaperRequestData staticWallpaperRequestToWireData(
   StaticWallpaperRequest request,
 ) {
   return StaticWallpaperRequestData(
@@ -388,60 +389,59 @@ class PigeonWallpaperClient implements WallpaperClient {
 
   final WallpaperApi _api;
 
+  /// Package-internal accessor so the facade can route additive endpoints
+  /// (such as `prewarmWallpaper`) through the same [WallpaperApi] instance
+  /// without breaking external [WallpaperClient] implementations.
+  WallpaperApi get internalApi => _api;
+
   @override
-  Future<WallpaperCapabilities> getCapabilities() async {
-    return capabilitiesFromData(await _api.getCapabilities());
+  Future<WallpaperCapabilities> getCapabilities() {
+    return _api.getCapabilities().then(capabilitiesFromData);
   }
 
   @override
   Future<WallpaperOperationResult> applyWallpaper(
     StaticWallpaperRequest request,
-  ) async {
-    return operationResultFromData(
-      await _api.applyWallpaper(_staticWallpaperRequestToWireData(request)),
-      expectedTarget: request.target,
-    );
+  ) {
+    final target = request.target;
+    return _api
+        .applyWallpaper(staticWallpaperRequestToWireData(request))
+        .then((data) => operationResultFromData(data, expectedTarget: target));
   }
 
   @override
   Future<WallpaperOperationResult> prepareVideoWallpaper(
     VideoWallpaperRequest request,
-  ) async {
-    return operationResultFromData(
-      await _api.prepareVideoWallpaper(
-        _videoWallpaperRequestToWireData(request),
-      ),
-      expectedTarget: request.target,
-    );
+  ) {
+    final target = request.target;
+    return _api
+        .prepareVideoWallpaper(_videoWallpaperRequestToWireData(request))
+        .then((data) => operationResultFromData(data, expectedTarget: target));
   }
 
   @override
   Future<WallpaperOperationResult> openLiveWallpaperPreview(
     VideoWallpaperRequest request,
-  ) async {
-    return operationResultFromData(
-      await _api.openLiveWallpaperPreview(
-        _videoWallpaperRequestToWireData(request),
-      ),
-      expectedTarget: request.target,
-    );
+  ) {
+    final target = request.target;
+    return _api
+        .openLiveWallpaperPreview(_videoWallpaperRequestToWireData(request))
+        .then((data) => operationResultFromData(data, expectedTarget: target));
   }
 
   @override
   Future<WallpaperOperationResult> applyOpenGlWallpaper(
     OpenGlLiveWallpaperRequest request,
-  ) async {
-    return operationResultFromData(
-      await _api.applyOpenGlWallpaper(
-        _openGlWallpaperRequestToWireData(request),
-      ),
-      expectedTarget: request.target,
-    );
+  ) {
+    final target = request.target;
+    return _api
+        .applyOpenGlWallpaper(_openGlWallpaperRequestToWireData(request))
+        .then((data) => operationResultFromData(data, expectedTarget: target));
   }
 
   @override
-  Future<LiveWallpaperScreens> getLiveWallpaperScreens() async {
-    return liveWallpaperScreensFromData(await _api.getLiveWallpaperScreens());
+  Future<LiveWallpaperScreens> getLiveWallpaperScreens() {
+    return _api.getLiveWallpaperScreens().then(liveWallpaperScreensFromData);
   }
 }
 

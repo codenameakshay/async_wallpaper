@@ -2,13 +2,36 @@ package com.codenameakshay.async_wallpaper
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 
 internal data class DailyScheduleEntry(val minuteOfDay: Int, val path: String)
 
 internal data class StoredDailySchedule(val entries: List<DailyScheduleEntry>, val target: Int) {
-  val minutes: List<Int> = entries.map { it.minuteOfDay }
+  val minutes: List<Int> = DailyScheduleMath.asImmutableMinutes(entries)
+  val sharedParentPath: String?
+  val entryFileNames: Array<String>
+
+  init {
+    if (entries.isEmpty()) {
+      sharedParentPath = null
+      entryFileNames = emptyArray()
+    } else {
+      val firstFile = File(entries[0].path)
+      val parent = firstFile.parent
+      var sameParent = parent != null
+      val names = Array(entries.size) { idx ->
+        val file = if (idx == 0) firstFile else File(entries[idx].path)
+        if (sameParent && idx > 0 && file.parent != parent) {
+          sameParent = false
+        }
+        file.name
+      }
+      sharedParentPath = if (sameParent) parent else null
+      entryFileNames = names
+    }
+  }
 }
 
 internal data class DailyScheduleSnapshot(val values: Map<String, *>)
@@ -25,17 +48,41 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
     schedule.entries.forEach { entry ->
       entries.put(JSONObject().put(JSON_MINUTE, entry.minuteOfDay).put(JSON_PATH, entry.path))
     }
+    val rawEntries = entries.toString()
     val saved = prefs.edit()
       .putBoolean(KEY_IS_RUNNING, true)
-      .putString(KEY_ENTRIES, entries.toString())
+      .putString(KEY_ENTRIES, rawEntries)
       .putInt(KEY_TARGET, schedule.target)
       .putInt(KEY_LAST_APPLIED_INDEX, appliedIndex)
       .putLong(KEY_NEXT_SWITCH_EPOCH_MS, 0L)
       .remove(KEY_LAST_ERROR)
       .commit()
-    cachedSchedule = null
-    if (!saved) restore(previous)
+    if (saved) {
+      val validParsed = if (isValidSchedule(schedule)) schedule else null
+      storeCacheFor(prefs).schedule = CachedSchedule(rawEntries, schedule.target, validParsed)
+    } else {
+      storeCacheFor(prefs).schedule = null
+      restore(previous)
+    }
     return saved
+  }
+
+  private fun isValidSchedule(schedule: StoredDailySchedule): Boolean {
+    if (schedule.target !in 0..TARGET_BOTH) return false
+    val length = schedule.entries.size
+    if (length !in MIN_ENTRIES..DailyScheduleRequestValidator.MAX_ENTRIES) return false
+    val seenMinutes = BooleanArray(DailyScheduleMath.MINUTES_PER_DAY)
+    for (i in 0 until length) {
+      val entry = schedule.entries[i]
+      if (entry.minuteOfDay !in 0 until DailyScheduleMath.MINUTES_PER_DAY ||
+        entry.path.isBlank() ||
+        seenMinutes[entry.minuteOfDay]
+      ) {
+        return false
+      }
+      seenMinutes[entry.minuteOfDay] = true
+    }
+    return true
   }
 
   fun getSchedule(): StoredDailySchedule? = runCatching {
@@ -43,12 +90,13 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
     val raw = prefs.getString(KEY_ENTRIES, null) ?: return@runCatching null
     val target = prefs.getInt(KEY_TARGET, TARGET_BOTH)
     if (target !in 0..TARGET_BOTH) return@runCatching null
-    val cached = cachedSchedule
+    val cache = storeCacheFor(prefs)
+    val cached = cache.schedule
     if (cached != null && cached.rawEntries == raw && cached.target == target) {
       return@runCatching cached.schedule
     }
     val parsed = parseSchedule(raw, target)
-    cachedSchedule = CachedSchedule(raw, target, parsed)
+    cache.schedule = CachedSchedule(raw, target, parsed)
     parsed
   }.getOrNull()
 
@@ -76,7 +124,7 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
 
   fun stop(): Boolean {
     val stopped = stopEditor().commit()
-    cachedSchedule = null
+    storeCacheFor(prefs).schedule = null
     if (!stopped) stopEditor().apply()
     return stopped
   }
@@ -96,14 +144,63 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
 
   fun getLastAppliedIndex(): Int? = getLastAppliedIndex(getSchedule()?.entries?.size ?: 0)
 
-  fun recordApplied(index: Int): Boolean {
-    val previous = snapshot()
-    val saved = prefs.edit().putInt(KEY_LAST_APPLIED_INDEX, index).remove(KEY_LAST_ERROR).commit()
-    if (!saved) restore(previous)
+  fun recordApplied(index: Int, nextSwitchEpochMs: Long? = null): Boolean {
+    val hadLastApplied = prefs.contains(KEY_LAST_APPLIED_INDEX)
+    val prevLastApplied = if (hadLastApplied) runCatching { prefs.getInt(KEY_LAST_APPLIED_INDEX, -1) }.getOrNull() else null
+    val hadLastError = prefs.contains(KEY_LAST_ERROR)
+    val prevLastError = if (hadLastError) runCatching { prefs.getString(KEY_LAST_ERROR, null) }.getOrNull() else null
+    val hadNextSwitch = nextSwitchEpochMs != null && prefs.contains(KEY_NEXT_SWITCH_EPOCH_MS)
+    val prevNextSwitch = if (hadNextSwitch) runCatching { prefs.getLong(KEY_NEXT_SWITCH_EPOCH_MS, 0L) }.getOrNull() else null
+
+    val editor = prefs.edit()
+      .putInt(KEY_LAST_APPLIED_INDEX, index)
+      .remove(KEY_LAST_ERROR)
+    if (nextSwitchEpochMs != null) {
+      editor.putLong(KEY_NEXT_SWITCH_EPOCH_MS, nextSwitchEpochMs)
+    }
+    val saved = editor.commit()
+    if (!saved) {
+      val rollback = prefs.edit()
+      if (hadLastApplied && prevLastApplied != null) {
+        rollback.putInt(KEY_LAST_APPLIED_INDEX, prevLastApplied)
+      } else {
+        rollback.remove(KEY_LAST_APPLIED_INDEX)
+      }
+      if (hadLastError && prevLastError != null) {
+        rollback.putString(KEY_LAST_ERROR, prevLastError)
+      } else {
+        rollback.remove(KEY_LAST_ERROR)
+      }
+      if (nextSwitchEpochMs != null) {
+        if (hadNextSwitch && prevNextSwitch != null) {
+          rollback.putLong(KEY_NEXT_SWITCH_EPOCH_MS, prevNextSwitch)
+        } else {
+          rollback.remove(KEY_NEXT_SWITCH_EPOCH_MS)
+        }
+      }
+      rollback.apply()
+    }
     return saved
   }
 
+  /** Coalesces error + optional next-switch + optional clear-last-applied into one commit. */
+  fun recordApplyFailure(
+    error: String,
+    nextSwitchEpochMs: Long? = null,
+    clearLastApplied: Boolean = false,
+  ) {
+    val editor = prefs.edit().putString(KEY_LAST_ERROR, error)
+    if (nextSwitchEpochMs != null) {
+      editor.putLong(KEY_NEXT_SWITCH_EPOCH_MS, nextSwitchEpochMs)
+    }
+    if (clearLastApplied) {
+      editor.remove(KEY_LAST_APPLIED_INDEX)
+    }
+    editor.commit()
+  }
+
   fun clearLastAppliedIndex() {
+    if (!prefs.contains(KEY_LAST_APPLIED_INDEX)) return
     prefs.edit().remove(KEY_LAST_APPLIED_INDEX).commit()
   }
 
@@ -111,7 +208,7 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
 
   fun restore(snapshot: DailyScheduleSnapshot): Boolean {
     val restored = restoreEditor(snapshot).commit()
-    cachedSchedule = null
+    storeCacheFor(prefs).schedule = null
     if (!restored) restoreEditor(snapshot).apply()
     return restored
   }
@@ -136,6 +233,9 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
     runCatching { prefs.getLong(KEY_NEXT_SWITCH_EPOCH_MS, 0L) }.getOrDefault(0L)
 
   fun setNextSwitchEpochMs(epochMs: Long) {
+    if (prefs.contains(KEY_NEXT_SWITCH_EPOCH_MS) && getNextSwitchEpochMs() == epochMs) {
+      return
+    }
     prefs.edit().putLong(KEY_NEXT_SWITCH_EPOCH_MS, epochMs).commit()
   }
 
@@ -165,7 +265,20 @@ internal class DailyScheduleStore(private val prefs: SharedPreferences) {
       val schedule: StoredDailySchedule?,
     )
 
+    private class StoreCache(val prefs: SharedPreferences) {
+      @Volatile
+      var schedule: CachedSchedule? = null
+    }
+
     @Volatile
-    private var cachedSchedule: CachedSchedule? = null
+    private var lastStoreCache: StoreCache? = null
+
+    private fun storeCacheFor(prefs: SharedPreferences): StoreCache {
+      val existing = lastStoreCache
+      if (existing != null && existing.prefs === prefs) {
+        return existing
+      }
+      return StoreCache(prefs).also { lastStoreCache = it }
+    }
   }
 }

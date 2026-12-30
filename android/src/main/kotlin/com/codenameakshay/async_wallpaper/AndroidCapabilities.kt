@@ -2,12 +2,15 @@ package com.codenameakshay.async_wallpaper
 
 import android.app.ActivityManager
 import android.app.WallpaperManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Android-only capability probes shared by the structured wallpaper endpoints. */
 object AndroidCapabilities {
@@ -25,7 +28,11 @@ object AndroidCapabilities {
   )
 
   private const val SNAPSHOT_TTL_MS = 2_000L
+  private const val STATIC_SUPPORT_TTL_MS = 30_000L
+  private const val ACTION_USER_RESTRICTIONS_CHANGED = "android.os.action.USER_RESTRICTIONS_CHANGED"
   private const val OPENGL_ES2_VERSION = 0x20000
+
+  private val restrictionReceiverRegistered = AtomicBoolean(false)
 
   @Volatile
   private var cachedSnapshot: CachedSnapshot? = null
@@ -135,13 +142,15 @@ object AndroidCapabilities {
   }
 
   fun staticWallpaperSupport(context: Context): StaticWallpaperSupport {
+    val appContext = context.applicationContext
+    registerRestrictionReceiver(appContext)
     val supported = cachedWallpaperSupported
     val allowedCached = cachedSettingAllowed
     val now = SystemClock.elapsedRealtime()
-    if (supported != null && allowedCached != null && now - cachedSettingAllowedAtMs < SNAPSHOT_TTL_MS) {
+    if (supported != null && allowedCached != null && now - cachedSettingAllowedAtMs < STATIC_SUPPORT_TTL_MS) {
       return StaticWallpaperSupport(supported, allowedCached)
     }
-    val manager = WallpaperManager.getInstance(context.applicationContext)
+    val manager = WallpaperManager.getInstance(appContext)
     val resolvedSupported = supported ?: runCatching {
       manager.isWallpaperSupported
     }.getOrDefault(false).also { cachedWallpaperSupported = it }
@@ -149,6 +158,26 @@ object AndroidCapabilities {
     cachedSettingAllowed = resolvedAllowed
     cachedSettingAllowedAtMs = now
     return StaticWallpaperSupport(resolvedSupported, resolvedAllowed)
+  }
+
+  private fun registerRestrictionReceiver(appContext: Context) {
+    if (!restrictionReceiverRegistered.compareAndSet(false, true)) return
+    runCatching {
+      val filter = IntentFilter(ACTION_USER_RESTRICTIONS_CHANGED)
+      val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+          invalidateSetWallpaperAllowed()
+        }
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("UnspecifiedRegisterReceiverFlag")
+        appContext.registerReceiver(receiver, filter)
+      }
+    }.onFailure {
+      restrictionReceiverRegistered.set(false)
+    }
   }
 
   fun hasVideoLiveWallpaper(context: Context): Boolean {

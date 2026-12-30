@@ -46,6 +46,18 @@ class WallpaperSource {
       contentUri = null,
       _bytes = Uint8List.fromList(value);
 
+  /// Creates an in-memory byte source without copying [value].
+  ///
+  /// The caller must not mutate [value] while this source or any request
+  /// containing it is in use. Prefer this over [WallpaperSource.bytes] for
+  /// large immutable or owned buffers to avoid an extra multi-megabyte
+  /// allocation and copy.
+  const WallpaperSource.bytesView(Uint8List value)
+    : url = null,
+      filePath = null,
+      contentUri = null,
+      _bytes = value;
+
   /// The URL value when this is a URL source.
   final String? url;
 

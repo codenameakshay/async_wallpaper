@@ -21,7 +21,9 @@ class WallpaperRotationCoordinatorTest {
         WallpaperRotationCoordinator.withLock {
           transactionEntered.countDown()
           check(releaseTransaction.await(5, TimeUnit.SECONDS))
-          WallpaperRotationCoordinator.withLock { Unit }
+          var nestedEntered = false
+          WallpaperRotationCoordinator.withLock { nestedEntered = true }
+          check(nestedEntered)
         }
       }
       assertTrue(transactionEntered.await(5, TimeUnit.SECONDS))

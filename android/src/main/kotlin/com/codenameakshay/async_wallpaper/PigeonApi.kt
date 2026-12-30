@@ -1194,6 +1194,11 @@ interface WallpaperApi {
   fun getCapabilities(callback: (Result<WallpaperCapabilitiesData>) -> Unit)
   /** Applies a static wallpaper using the structured 3.2 transport contract. */
   fun applyWallpaper(request: StaticWallpaperRequestData, callback: (Result<OperationResultData>) -> Unit)
+  /**
+   * Pre-fetches, decodes, transforms, and caches a static wallpaper stream so a subsequent
+   * [applyWallpaper] call can skip source loading and encoding.
+   */
+  fun prewarmWallpaper(request: StaticWallpaperRequestData, callback: (Result<Boolean>) -> Unit)
   /** Prepares a video live wallpaper without claiming that it was applied. */
   fun prepareVideoWallpaper(request: VideoWallpaperRequestData, callback: (Result<OperationResultData>) -> Unit)
   /** Opens the live-wallpaper UI and reports that distinct outcome. */
@@ -1292,6 +1297,26 @@ interface WallpaperApi {
             val args = message as List<Any?>
             val requestArg = args[0] as StaticWallpaperRequestData
             api.applyWallpaper(requestArg) { result: Result<OperationResultData> ->
+              val error = result.exceptionOrNull()
+              if (error != null) {
+                reply.reply(wrapError(error))
+              } else {
+                val data = result.getOrNull()
+                reply.reply(wrapResult(data))
+              }
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.async_wallpaper.WallpaperApi.prewarmWallpaper$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val requestArg = args[0] as StaticWallpaperRequestData
+            api.prewarmWallpaper(requestArg) { result: Result<Boolean> ->
               val error = result.exceptionOrNull()
               if (error != null) {
                 reply.reply(wrapError(error))

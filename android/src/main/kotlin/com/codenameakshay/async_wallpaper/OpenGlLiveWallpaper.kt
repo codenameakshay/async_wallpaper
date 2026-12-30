@@ -277,6 +277,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
 
     override fun onCreate(surfaceHolder: SurfaceHolder) {
       super.onCreate(surfaceHolder)
+      renderThread.setPreview(isPreview)
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && perScreen && !isPreview) {
         adoptScreenContent()
       }
@@ -422,7 +423,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
     private var surfaceGeneration = 0L
     private var attachedGeneration = -1L
     private var frameGeneration = 0L
-    private var scheduledFrameGeneration: Long? = null
+    private var scheduledFrameGeneration: Long = NO_SCHEDULED_FRAME
     private var scheduledFrameImmediate = false
     private var fatalSurfaceGeneration: Long? = null
     private var renderer: GlRenderer? = null
@@ -436,7 +437,13 @@ class OpenGlLiveWallpaper : WallpaperService() {
     private val touchDispatchQueued = AtomicBoolean(false)
     private val pendingOffset = AtomicLong(0L)
     private val offsetDispatchQueued = AtomicBoolean(false)
+    private val surfaceDetaching = AtomicBoolean(false)
+    @Volatile
+    private var isPreviewEngine = true
+    private var consecutiveContextLosses = 0
+    private var fellBackToDefaultShader = false
     private val frameState = GlRenderer.FrameState(0f, 1, 1, 0.5f, 0.5f, 0f, 0f)
+    @Volatile
     private var tiltSensor: TiltSensor? = null
     private val tiltLifecycle = TiltLifecycle { active ->
       if (active) {
@@ -455,7 +462,8 @@ class OpenGlLiveWallpaper : WallpaperService() {
       val packed = pendingTouchRaw.get()
       touchX = (unpackFirst(packed) / width.toFloat()).coerceIn(0f, 1f)
       touchY = (unpackSecond(packed) / height.toFloat()).coerceIn(0f, 1f)
-      if (renderer?.usesTouch != false) {
+      // Do not let touch events bypass context-loss backoff or wake a paused recovery loop.
+      if (consecutiveContextLosses == 0 && renderer?.usesTouch != false) {
         scheduleFrame(immediate = true)
       }
     }
@@ -467,27 +475,32 @@ class OpenGlLiveWallpaper : WallpaperService() {
       val packed = pendingOffset.get()
       offsetX = unpackFirst(packed).coerceIn(0f, 1f)
       offsetY = unpackSecond(packed).coerceIn(0f, 1f)
-      if (renderer?.usesOffset != false) {
+      if (consecutiveContextLosses == 0 && renderer?.usesOffset != false) {
         scheduleFrame(immediate = true)
       }
     }
     private val frameRunnable = Runnable {
       val generation = scheduledFrameGeneration
       if (scheduledFrameGeneration == generation) {
-        scheduledFrameGeneration = null
+        scheduledFrameGeneration = NO_SCHEDULED_FRAME
         scheduledFrameImmediate = false
       }
-      if (destroyed || generation == null || generation != frameGeneration || !canRender()) {
+      if (destroyed || surfaceDetaching.get() || generation == NO_SCHEDULED_FRAME || generation != frameGeneration || !canRender()) {
         return@Runnable
       }
       drawFrame()
       val activeRenderer = renderer
-      if (activeRenderer == null || activeRenderer.usesTime || activeRenderer.usesTilt) {
+      if (activeRenderer != null && (activeRenderer.usesTime || activeRenderer.usesTilt)) {
         scheduleFrame(immediate = false)
       }
     }
 
+    fun setPreview(preview: Boolean) {
+      isPreviewEngine = preview
+    }
+
     fun surfaceCreated(newSurface: Surface) {
+      surfaceDetaching.set(false)
       handler.post {
         if (destroyed) {
           return@post
@@ -497,6 +510,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
         surfaceGeneration += 1L
         attachedGeneration = -1L
         fatalSurfaceGeneration = null
+        consecutiveContextLosses = 0
         invalidateScheduledFrame()
         scheduleFrame(immediate = true)
       }
@@ -516,11 +530,12 @@ class OpenGlLiveWallpaper : WallpaperService() {
 
     /**
      * Detaches EGL from [destroyedSurface] and waits for it, because SurfaceHolder.Callback
-     * requires that nothing draws to the surface after onSurfaceDestroyed returns. The render
-     * thread never waits on the main thread, so the bounded wait cannot deadlock.
+     * requires that nothing draws to the surface after onSurfaceDestroyed returns. Setting
+     * [surfaceDetaching] and posting at front of queue preempts any queued frames immediately.
      */
     fun surfaceDestroyed(destroyedSurface: Surface) {
-      val detached = postAndAwait(handler::post, SURFACE_DESTROYED_WAIT_MILLIS) {
+      surfaceDetaching.set(true)
+      val detached = postAndAwait(handler::postAtFrontOfQueue, SURFACE_DESTROYED_WAIT_MILLIS) {
         if (destroyed) {
           return@postAndAwait
         }
@@ -545,6 +560,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
         tiltLifecycle.visibilityChanged(isVisible)
         invalidateScheduledFrame()
         if (visible) {
+          consecutiveContextLosses = 0
           scheduleFrame(immediate = true)
         }
       }
@@ -584,6 +600,8 @@ class OpenGlLiveWallpaper : WallpaperService() {
         previousConfiguration.close()
         attachedGeneration = -1L
         fatalSurfaceGeneration = null
+        consecutiveContextLosses = 0
+        fellBackToDefaultShader = false
         invalidateScheduledFrame()
         scheduleFrame(immediate = true)
       }
@@ -593,13 +611,14 @@ class OpenGlLiveWallpaper : WallpaperService() {
     }
 
     fun shutdown() {
+      surfaceDetaching.set(true)
       if (Thread.currentThread() === thread) {
         releaseOnRenderThread()
         thread.quitSafely()
         return
       }
       val released = CountDownLatch(1)
-      val accepted = handler.post {
+      val accepted = handler.postAtFrontOfQueue {
         releaseOnRenderThread()
         released.countDown()
         thread.quitSafely()
@@ -607,13 +626,18 @@ class OpenGlLiveWallpaper : WallpaperService() {
       if (accepted) {
         // Do not perform EGL cleanup from the service/UI thread. A bounded wait gives the queued
         // render task a chance to release resources without risking an indefinite lifecycle stall.
-        runCatching { released.await(SHUTDOWN_WAIT_MILLIS, TimeUnit.MILLISECONDS) }
+        val finished = runCatching { released.await(SHUTDOWN_WAIT_MILLIS, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!finished) {
+          // Ensure hardware sensor listener cannot leak if the render thread is hung in EGL.
+          tiltSensor?.setActive(false)
+        }
       } else {
+        tiltSensor?.setActive(false)
         loadedConfiguration.close()
       }
     }
 
-    private fun scheduleFrame(immediate: Boolean = false) {
+    private fun scheduleFrame(immediate: Boolean = false, overrideDelayMillis: Long? = null) {
       if (!canRender()) {
         return
       }
@@ -627,6 +651,11 @@ class OpenGlLiveWallpaper : WallpaperService() {
       scheduledFrameGeneration = generation
       scheduledFrameImmediate = immediate
       val nowNanos = SystemClock.elapsedRealtimeNanos()
+      if (overrideDelayMillis != null) {
+        nextFrameTargetNanos = nowNanos + overrideDelayMillis * 1_000_000L
+        handler.postDelayed(frameRunnable, overrideDelayMillis)
+        return
+      }
       if (immediate) {
         nextFrameTargetNanos = nowNanos
         handler.post(frameRunnable)
@@ -643,6 +672,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
     }
 
     private fun drawFrame() {
+      if (surfaceDetaching.get()) return
       val currentSurface = surface ?: return
       if (!currentSurface.isValid) {
         handleSurfaceLost()
@@ -687,13 +717,22 @@ class OpenGlLiveWallpaper : WallpaperService() {
 
     private fun handleRendererResult(result: GlRenderer.Result) {
       when (result) {
-        is GlRenderer.Result.Success -> Unit
+        is GlRenderer.Result.Success -> {
+          consecutiveContextLosses = 0
+        }
         is GlRenderer.Result.ContextLost -> {
           tiltLifecycle.rendererUnavailable()
           renderer?.release()
           renderer = null
           attachedGeneration = -1L
-          // A context loss is recoverable. The next scheduled frame creates fresh EGL resources.
+          val backoffMs = contextLossBackoffMillis(consecutiveContextLosses)
+          consecutiveContextLosses += 1
+          if (backoffMs != null) {
+            scheduleFrame(immediate = false, overrideDelayMillis = backoffMs)
+          } else {
+            Log.w(TAG, "Pausing OpenGL context-loss recovery after $consecutiveContextLosses consecutive losses")
+            invalidateScheduledFrame()
+          }
         }
         is GlRenderer.Result.SurfaceLost -> handleSurfaceLost()
         is GlRenderer.Result.Failure -> {
@@ -706,6 +745,25 @@ class OpenGlLiveWallpaper : WallpaperService() {
           renderer?.release()
           renderer = null
           attachedGeneration = -1L
+          // On a live (non-preview) engine, if a shader fails driver compile/link (e.g. on a
+          // window-only EGL device or after a driver OTA), fall back to the built-in default
+          // shader once instead of leaving the user's home/lock screen permanently black.
+          val isShaderCompileFailure =
+            result.code == GlRenderer.ERROR_FRAGMENT_SHADER_COMPILATION_FAILED ||
+              result.code == GlRenderer.ERROR_PROGRAM_LINK_FAILED
+          if (!isPreviewEngine && isShaderCompileFailure && !fellBackToDefaultShader) {
+            fellBackToDefaultShader = true
+            val previous = loadedConfiguration
+            loadedConfiguration = LoadedOpenGlConfiguration(
+              OpenGlWallpaperConfigurationStore.defaultConfiguration(),
+              null,
+            )
+            frameIntervalNanos = frameIntervalNanosFor(loadedConfiguration.configuration)
+            previous.close()
+            invalidateScheduledFrame()
+            scheduleFrame(immediate = true)
+            return
+          }
           // Compilation/linking and texture-source failures need a new configuration or surface;
           // do not spin at the requested FPS while a persistent failure remains.
           fatalSurfaceGeneration = surfaceGeneration
@@ -723,12 +781,13 @@ class OpenGlLiveWallpaper : WallpaperService() {
     }
 
     private fun canRender(): Boolean {
-      return !destroyed && visible && surface != null && fatalSurfaceGeneration != surfaceGeneration
+      return !destroyed && !surfaceDetaching.get() && visible && surface != null &&
+        fatalSurfaceGeneration != surfaceGeneration
     }
 
     private fun invalidateScheduledFrame() {
       frameGeneration += 1L
-      scheduledFrameGeneration = null
+      scheduledFrameGeneration = NO_SCHEDULED_FRAME
       scheduledFrameImmediate = false
       nextFrameTargetNanos = 0L
       handler.removeCallbacks(frameRunnable)
@@ -750,6 +809,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
     }
 
     private companion object {
+      private const val NO_SCHEDULED_FRAME = -1L
       private const val NANOS_PER_SECOND = 1_000_000_000.0
       private const val NANOS_PER_SECOND_LONG = 1_000_000_000L
       private const val SHUTDOWN_WAIT_MILLIS = 1_000L
@@ -771,6 +831,11 @@ class OpenGlLiveWallpaper : WallpaperService() {
 
       private fun unpackSecond(packed: Long): Float = Float.fromBits(packed.toInt())
     }
+  }
+
+  internal sealed class CachedDriverCheckResult {
+    object Passed : CachedDriverCheckResult()
+    data class Rejected(val error: ShaderProgramValidator.ValidationError) : CachedDriverCheckResult()
   }
 
   companion object {
@@ -807,7 +872,7 @@ class OpenGlLiveWallpaper : WallpaperService() {
       if (validation is ShaderProgramValidator.Result.Invalid) {
         return OpenGlConfigurationStageResult.Rejected(validation.error)
       }
-      checkShaderOnDriver(configuration.fragmentShader)?.let { error ->
+      checkShaderOnDriver(context.applicationContext, configuration.fragmentShader)?.let { error ->
         return OpenGlConfigurationStageResult.Rejected(error)
       }
       return try {
@@ -840,38 +905,176 @@ class OpenGlLiveWallpaper : WallpaperService() {
 
     /**
      * Compiles and links [fragmentShader] in a warm pbuffer context on an idle-evicted worker
-     * thread. Definitive compile/link outcomes are cached by SHA-256. Returns the rejection for a
-     * shader the driver refuses. Returns null when the shader links, or when the check cannot run
-     * here (no EGL, a window-only config, or no answer within [SHADER_CHECK_TIMEOUT_MILLIS]); the
-     * render thread's own compile stays authoritative then.
+     * thread. Definitive compile/link outcomes are cached in a fast L1 string cache (avoiding
+     * SHA-256 on hot repeats), an L2 SHA-256 RAM cache, and persisted across restarts keyed by
+     * `Build.FINGERPRINT` + GPU driver signature (`GL_VENDOR|GL_RENDERER|GL_VERSION`).
      */
     private fun checkShaderOnDriver(
+      appContext: Context,
       fragmentShader: String,
     ): ShaderProgramValidator.ValidationError? {
+      // Fast L1 cache checked before SHA-256 for sub-15us warm staging.
+      synchronized(shaderCheckL1Lock) {
+        for (i in 0 until shaderCheckL1.size) {
+          val entry = shaderCheckL1[i]
+          if (entry.shader === fragmentShader ||
+            (entry.shader.length == fragmentShader.length && entry.shader == fragmentShader)
+          ) {
+            return when (val r = entry.result) {
+              CachedDriverCheckResult.Passed -> null
+              is CachedDriverCheckResult.Rejected -> r.error
+            }
+          }
+        }
+      }
+
+      val shaderHash = sha256HexOf(fragmentShader)
       synchronized(shaderCheckCacheLock) {
-        shaderCheckCache[fragmentShader]
+        shaderCheckCache[shaderHash]
       }?.let { cached ->
+        putDriverCheckL1(fragmentShader, cached)
         return when (cached) {
           CachedDriverCheckResult.Passed -> null
           is CachedDriverCheckResult.Rejected -> cached.error
         }
       }
 
+      val currentDriverKey = currentDriverFingerprintKey()
+      readPersistedDriverCheck(appContext, shaderHash, currentDriverKey)?.let { persisted ->
+        synchronized(shaderCheckCacheLock) {
+          shaderCheckCache[shaderHash] = persisted
+        }
+        putDriverCheckL1(fragmentShader, persisted)
+        return when (persisted) {
+          CachedDriverCheckResult.Passed -> null
+          is CachedDriverCheckResult.Rejected -> persisted.error
+        }
+      }
+
       val checked = warmShaderCheckWorker.check(fragmentShader, SHADER_CHECK_TIMEOUT_MILLIS)
       val rejection = shaderCheckRejection(checked)
+      val resolvedDriverKey = currentDriverFingerprintKey()
       if (checked is GlRenderer.Result.Success) {
         synchronized(shaderCheckCacheLock) {
-          shaderCheckCache[fragmentShader] = CachedDriverCheckResult.Passed
+          shaderCheckCache[shaderHash] = CachedDriverCheckResult.Passed
         }
+        putDriverCheckL1(fragmentShader, CachedDriverCheckResult.Passed)
+        persistDriverCheck(appContext, shaderHash, CachedDriverCheckResult.Passed, resolvedDriverKey)
       } else if (rejection != null) {
+        val rejected = CachedDriverCheckResult.Rejected(rejection)
         synchronized(shaderCheckCacheLock) {
-          shaderCheckCache[fragmentShader] = CachedDriverCheckResult.Rejected(rejection)
+          shaderCheckCache[shaderHash] = rejected
         }
+        putDriverCheckL1(fragmentShader, rejected)
+        persistDriverCheck(appContext, shaderHash, rejected, resolvedDriverKey)
       } else {
         Log.w(TAG, "Skipped the driver shader check: $checked")
       }
       return rejection
     }
+
+    private fun putDriverCheckL1(shader: String, result: CachedDriverCheckResult) {
+      if (shader.length > SHADER_CHECK_L1_MAX_TOTAL_CHARS) return
+      synchronized(shaderCheckL1Lock) {
+        var i = 0
+        while (i < shaderCheckL1.size) {
+          if (shaderCheckL1[i].shader == shader) {
+            shaderCheckL1TotalChars -= shaderCheckL1[i].shader.length
+            shaderCheckL1.removeAt(i)
+            break
+          }
+          i += 1
+        }
+        while (shaderCheckL1.isNotEmpty() &&
+          (shaderCheckL1.size >= SHADER_CHECK_L1_MAX_ENTRIES ||
+            shaderCheckL1TotalChars + shader.length > SHADER_CHECK_L1_MAX_TOTAL_CHARS)
+        ) {
+          val evicted = shaderCheckL1.removeAt(0)
+          shaderCheckL1TotalChars -= evicted.shader.length
+        }
+        shaderCheckL1.add(DriverCheckL1Entry(shader, result))
+        shaderCheckL1TotalChars += shader.length
+      }
+    }
+
+    private fun currentDriverFingerprintKey(): String {
+      val fp = Build.FINGERPRINT.orEmpty()
+      val gpuSig = warmShaderCheckWorker.driverSignature()
+      return if (gpuSig.isNullOrEmpty()) fp else "$fp|$gpuSig"
+    }
+
+    private fun driverCheckPrefs(appContext: Context) =
+      appContext.getSharedPreferences(DRIVER_CHECK_CACHE_PREFS, Context.MODE_PRIVATE)
+
+    private fun readPersistedDriverCheck(
+      appContext: Context,
+      shaderHash: String,
+      expectedDriverKey: String,
+    ): CachedDriverCheckResult? = runCatching {
+      val prefs = driverCheckPrefs(appContext)
+      val storedKey = prefs.getString(DRIVER_CHECK_FINGERPRINT_KEY, null) ?: return@runCatching null
+      val exactMatch = storedKey == expectedDriverKey
+      val fpPrefix = "${Build.FINGERPRINT.orEmpty()}|"
+      val prefixMatch = !exactMatch && !expectedDriverKey.contains('|') && storedKey.startsWith(fpPrefix)
+      if (!exactMatch && !prefixMatch) {
+        return@runCatching null
+      }
+      val raw = prefs.getString("$DRIVER_CHECK_ENTRY_PREFIX$shaderHash", null) ?: return@runCatching null
+      val decoded = decodePersistedDriverCheck(raw) ?: return@runCatching null
+      // On cold start before the GPU signature is known, never serve a persisted Rejected entry
+      // from a prefix match so Play GPU driver updates re-verify previously rejected shaders.
+      if (prefixMatch && decoded is CachedDriverCheckResult.Rejected) {
+        return@runCatching null
+      }
+      decoded
+    }.getOrNull()
+
+    private fun persistDriverCheck(
+      appContext: Context,
+      shaderHash: String,
+      outcome: CachedDriverCheckResult,
+      driverKey: String,
+    ) {
+      runCatching {
+        val prefs = driverCheckPrefs(appContext)
+        val editor = prefs.edit()
+        val storedKey = prefs.getString(DRIVER_CHECK_FINGERPRINT_KEY, null)
+        if (storedKey != driverKey) {
+          editor.clear().putString(DRIVER_CHECK_FINGERPRINT_KEY, driverKey)
+        } else if (prefs.all.size >= SHADER_CHECK_CACHE_MAX_ENTRIES + 2) {
+          editor.clear().putString(DRIVER_CHECK_FINGERPRINT_KEY, driverKey)
+        }
+        editor.putString("$DRIVER_CHECK_ENTRY_PREFIX$shaderHash", encodePersistedDriverCheck(outcome))
+        editor.apply()
+      }
+    }
+
+    internal fun encodePersistedDriverCheck(outcome: CachedDriverCheckResult): String {
+      return when (outcome) {
+        CachedDriverCheckResult.Passed -> "PASS"
+        is CachedDriverCheckResult.Rejected -> {
+          val err = outcome.error
+          "FAIL|${err.code.name}|${err.message.replace('\n', ' ')}|${err.details.orEmpty()}"
+        }
+      }
+    }
+
+    internal fun decodePersistedDriverCheck(raw: String): CachedDriverCheckResult? {
+      if (raw == "PASS") return CachedDriverCheckResult.Passed
+      if (!raw.startsWith("FAIL|")) return null
+      val firstSep = raw.indexOf('|', 5)
+      if (firstSep < 0) return null
+      val secondSep = raw.indexOf('|', firstSep + 1)
+      if (secondSep < 0) return null
+      val codeName = raw.substring(5, firstSep)
+      val code = runCatching { ShaderProgramValidator.ErrorCode.valueOf(codeName) }.getOrNull() ?: return null
+      val message = raw.substring(firstSep + 1, secondSep)
+      val details = raw.substring(secondSep + 1).takeIf { it.isNotEmpty() }
+      return CachedDriverCheckResult.Rejected(ShaderProgramValidator.ValidationError(code, message, details))
+    }
+
+    internal fun contextLossBackoffMillis(consecutiveLosses: Int): Long? =
+      CONTEXT_LOSS_BACKOFF_MS.getOrNull(consecutiveLosses)
 
     /** Commits a staged configuration after its caller has passed the foreground/activity check. */
     internal fun activatePreparedConfiguration(
@@ -933,20 +1136,29 @@ class OpenGlLiveWallpaper : WallpaperService() {
       context.startActivity(intent)
     }
 
-    private sealed class CachedDriverCheckResult {
-      object Passed : CachedDriverCheckResult()
-      data class Rejected(val error: ShaderProgramValidator.ValidationError) : CachedDriverCheckResult()
-    }
+    private class DriverCheckL1Entry(
+      val shader: String,
+      val result: CachedDriverCheckResult,
+    )
 
     private const val OPENGL_ES2_VERSION = 0x0002_0000
     private const val SHADER_CHECK_TIMEOUT_MILLIS = 2_000L
     private const val SHADER_CHECK_IDLE_TIMEOUT_MILLIS = 15_000L
     private const val SHADER_CHECK_CACHE_MAX_ENTRIES = 64
+    private const val SHADER_CHECK_L1_MAX_ENTRIES = 8
+    private const val SHADER_CHECK_L1_MAX_TOTAL_CHARS = 128 * 1024
+    private const val DRIVER_CHECK_CACHE_PREFS = "async_wallpaper.opengl_driver_cache"
+    private const val DRIVER_CHECK_FINGERPRINT_KEY = "build_fingerprint"
+    private const val DRIVER_CHECK_ENTRY_PREFIX = "s_"
+    private val CONTEXT_LOSS_BACKOFF_MS = longArrayOf(100L, 200L, 500L, 1_000L, 2_000L)
     private val shaderCheckRunning = AtomicBoolean(false)
     private val warmShaderCheckWorker = WarmShaderCheckWorker(
       running = shaderCheckRunning,
       idleTimeoutMillis = SHADER_CHECK_IDLE_TIMEOUT_MILLIS,
     )
+    private val shaderCheckL1Lock = Any()
+    private val shaderCheckL1 = ArrayList<DriverCheckL1Entry>(SHADER_CHECK_L1_MAX_ENTRIES)
+    private var shaderCheckL1TotalChars = 0
     private val shaderCheckCacheLock = Any()
     private val shaderCheckCache = object : LinkedHashMap<String, CachedDriverCheckResult>(
       SHADER_CHECK_CACHE_MAX_ENTRIES + 1,
@@ -973,6 +1185,12 @@ private class WarmShaderCheckWorker(
   private var workerThread: HandlerThread? = null
   private var workerHandler: Handler? = null
   private var session: ShaderCheckSession? = null
+  @Volatile
+  private var lastKnownDriverSignature: String? = null
+
+  fun driverSignature(): String? = lastKnownDriverSignature ?: synchronized(workerLock) {
+    session?.driverSignature
+  }
 
   private val idleReleaseRunnable = Runnable {
     val activeSession: ShaderCheckSession?
@@ -998,23 +1216,10 @@ private class WarmShaderCheckWorker(
     val result = AtomicReference<GlRenderer.Result>()
     val done = CountDownLatch(1)
     val posted = try {
-      val (currentHandler, currentSession) = ensureWorker()
-      currentHandler.post {
-        try {
-          result.set(currentSession.check(fragmentShader))
-        } catch (error: Throwable) {
-          runCatching { currentSession.release() }
-          result.set(GlRenderer.Result.Failure(SHADER_CHECK_SKIPPED, "The shader check failed: $error"))
-        } finally {
-          synchronized(workerLock) {
-            if (workerHandler === currentHandler) {
-              currentHandler.removeCallbacks(idleReleaseRunnable)
-              currentHandler.postDelayed(idleReleaseRunnable, idleTimeoutMillis)
-            }
-          }
-          running.set(false)
-          done.countDown()
-        }
+      postToWorker(fragmentShader, result, done) || run {
+        // Dying thread may report isAlive == true briefly during quitSafely(); reset and retry once.
+        resetWorker()
+        postToWorker(fragmentShader, result, done)
       }
     } catch (error: Throwable) {
       running.set(false)
@@ -1036,6 +1241,39 @@ private class WarmShaderCheckWorker(
     } else {
       GlRenderer.Result.Failure(SHADER_CHECK_SKIPPED, "The shader check gave no result within $timeoutMillis ms.")
     }
+  }
+
+  private fun postToWorker(
+    fragmentShader: String,
+    result: AtomicReference<GlRenderer.Result>,
+    done: CountDownLatch,
+  ): Boolean {
+    val (currentHandler, currentSession) = ensureWorker()
+    return currentHandler.post {
+      try {
+        val checked = currentSession.check(fragmentShader)
+        currentSession.driverSignature?.let { sig -> lastKnownDriverSignature = sig }
+        result.set(checked)
+      } catch (error: Throwable) {
+        runCatching { currentSession.release() }
+        result.set(GlRenderer.Result.Failure(SHADER_CHECK_SKIPPED, "The shader check failed: $error"))
+      } finally {
+        synchronized(workerLock) {
+          if (workerHandler === currentHandler) {
+            currentHandler.removeCallbacks(idleReleaseRunnable)
+            currentHandler.postDelayed(idleReleaseRunnable, idleTimeoutMillis)
+          }
+        }
+        running.set(false)
+        done.countDown()
+      }
+    }
+  }
+
+  private fun resetWorker() = synchronized(workerLock) {
+    workerThread = null
+    workerHandler = null
+    session = null
   }
 
   private fun ensureWorker(): Pair<Handler, ShaderCheckSession> = synchronized(workerLock) {
@@ -1164,6 +1402,8 @@ internal object OpenGlWallpaperConfigurationStore {
   private val configurationLock = ReentrantLock()
   // Serializes blob installation, hardlinking, and unreferenced blob pruning inside blobs/.
   private val blobLock = Any()
+  // Active temp filenames currently being written outside blobLock so the reaper never deletes them.
+  private val activeStagingTempNames = HashSet<String>()
   private val textureFileHashCacheLock = Any()
   private val textureFileHashCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
     override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 64
@@ -1246,6 +1486,41 @@ internal object OpenGlWallpaperConfigurationStore {
     }
   }
 
+  private class RecordedScreenMirror(
+    val prefsRef: java.lang.ref.WeakReference<android.content.SharedPreferences>,
+    val directories: MutableMap<LiveScreen, String?>,
+  )
+
+  private val recordedScreensMemoryLock = Any()
+  // Identity-matched list (never calls hashCode/equals on SharedPreferences proxies).
+  private val recordedScreensMemory = ArrayList<RecordedScreenMirror>()
+  private val screenPersistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "AsyncWallpaper-OpenGlPrefs").apply { isDaemon = true }
+  }
+
+  private fun recordedScreenMirrorForLocked(
+    preferences: android.content.SharedPreferences,
+    create: Boolean,
+  ): MutableMap<LiveScreen, String?>? {
+    var i = recordedScreensMemory.size - 1
+    var found: MutableMap<LiveScreen, String?>? = null
+    while (i >= 0) {
+      val entry = recordedScreensMemory[i]
+      val target = entry.prefsRef.get()
+      if (target == null) {
+        recordedScreensMemory.removeAt(i)
+      } else if (target === preferences) {
+        found = entry.directories
+      }
+      i -= 1
+    }
+    if (found == null && create) {
+      found = HashMap()
+      recordedScreensMemory.add(RecordedScreenMirror(java.lang.ref.WeakReference(preferences), found))
+    }
+    return found
+  }
+
   /** Remembers what each screen's engine draws, so its textures survive cleanup and callers can ask. */
   fun recordScreens(context: Context, wallpaperIds: Map<LiveScreen, Int>, content: LiveScreenContent) =
     recordScreens(context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE), wallpaperIds, content)
@@ -1258,6 +1533,10 @@ internal object OpenGlWallpaperConfigurationStore {
     configurationLock.withLock {
       if (wallpaperIds.isEmpty()) {
         return@withLock
+      }
+      synchronized(recordedScreensMemoryLock) {
+        val map = recordedScreenMirrorForLocked(preferences, create = true)!!
+        wallpaperIds.keys.forEach { screen -> map[screen] = content.textureDirectory }
       }
       val existing = screenRecords(preferences)
       val unchanged = wallpaperIds.all { (screen, wallpaperId) ->
@@ -1280,6 +1559,12 @@ internal object OpenGlWallpaperConfigurationStore {
         }
       }
       editor.apply()
+      // Follow up with a durable background commit so process death cannot drop recorded screens.
+      runCatching {
+        screenPersistExecutor.execute {
+          runCatching { preferences.edit().commit() }
+        }
+      }
     }
 
   fun screenRecords(context: Context): Map<LiveScreen, LiveScreenRecord> = configurationLock.withLock {
@@ -1288,7 +1573,7 @@ internal object OpenGlWallpaperConfigurationStore {
 
   private fun screenRecords(preferences: android.content.SharedPreferences): Map<LiveScreen, LiveScreenRecord> {
     val values = preferences.all
-    return LiveScreen.values().mapNotNull { screen ->
+    return LiveScreen.ALL.mapNotNull { screen ->
       val prefix = screenPrefix(screen)
       val wallpaperId = values["$prefix$KEY_SCREEN_WALLPAPER_ID"] as? Int ?: return@mapNotNull null
       val content = LiveScreenContent.fromEntries(
@@ -1304,11 +1589,18 @@ internal object OpenGlWallpaperConfigurationStore {
     preferences: android.content.SharedPreferences,
     rootDirectory: File,
   ): Set<File> {
-    val directories = HashSet<File>(LiveScreen.values().size)
-    for (screen in LiveScreen.values()) {
+    val directories = HashSet<File>(LiveScreen.ALL.size * 2)
+    for (screen in LiveScreen.ALL) {
       val name = preferences.getString("${screenPrefix(screen)}$KEY_SCREEN_TEXTURE_DIRECTORY", null)
       if (name != null && LiveScreenContent.isGenerationDirectoryName(name)) {
         directories += File(rootDirectory, name)
+      }
+    }
+    synchronized(recordedScreensMemoryLock) {
+      recordedScreenMirrorForLocked(preferences, create = false)?.values?.forEach { name ->
+        if (name != null && LiveScreenContent.isGenerationDirectoryName(name)) {
+          directories += File(rootDirectory, name)
+        }
       }
     }
     return directories
@@ -1510,7 +1802,7 @@ internal object OpenGlWallpaperConfigurationStore {
     }
   }
 
-  private fun defaultConfiguration(): OpenGlWallpaperConfiguration {
+  internal fun defaultConfiguration(): OpenGlWallpaperConfiguration {
     return OpenGlWallpaperConfiguration(
       fragmentShader = DEFAULT_FRAGMENT_SHADER,
       frameRate = OpenGlWallpaperConfiguration.DEFAULT_FRAME_RATE,
@@ -1547,6 +1839,7 @@ internal object OpenGlWallpaperConfigurationStore {
       return
     }
     val tempFile = File(blobsDirectory, ".tmp-${UUID.randomUUID()}")
+    synchronized(blobLock) { activeStagingTempNames.add(tempFile.name) }
     try {
       FileOutputStream(tempFile).use { output ->
         source.writeTo(output)
@@ -1555,6 +1848,7 @@ internal object OpenGlWallpaperConfigurationStore {
       }
       installBlobAndLink(tempFile, blobFile, size, destination, blobsDirectory)
     } finally {
+      synchronized(blobLock) { activeStagingTempNames.remove(tempFile.name) }
       if (tempFile.exists()) {
         tempFile.delete()
       }
@@ -1568,15 +1862,13 @@ internal object OpenGlWallpaperConfigurationStore {
     destination: File,
   ) {
     val sourceFile = File(source.path)
-    if (!sourceFile.isFile || !sourceFile.canRead()) {
-      throw TextureStorageException("Texture file is unavailable.")
-    }
-    val fileLength = sourceFile.length()
+    val statKeyAndSize = statTextureFile(sourceFile)
+      ?: throw TextureStorageException("Texture file is unavailable.")
+    val statCacheKey = statKeyAndSize.first
+    val fileLength = statKeyAndSize.second
     if (fileLength > ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES) {
       throw TextureStorageException("Texture file exceeds the configured byte limit.")
     }
-    val fileMtime = sourceFile.lastModified()
-    val statCacheKey = "${sourceFile.absolutePath}|$fileLength|$fileMtime"
     val cachedHashHex = synchronized(textureFileHashCacheLock) {
       textureFileHashCache[statCacheKey]
     }
@@ -1586,34 +1878,52 @@ internal object OpenGlWallpaperConfigurationStore {
         return
       }
     }
-    val (hashHex, size) = try {
-      hashBoundedFile(sourceFile)
-    } catch (error: IOException) {
-      throw TextureStorageException(error.message ?: "Unable to read a texture source.")
-    }
-    if (size == fileLength) {
-      synchronized(textureFileHashCacheLock) {
-        textureFileHashCache[statCacheKey] = hashHex
-      }
-    }
-    val blobFile = File(blobsDirectory, "$hashHex$TEXTURE_FILE_SUFFIX")
-    if (tryLinkExistingBlob(blobFile, size, destination)) {
-      return
-    }
+    // Single-pass stream + SHA-256 directly to temp file (avoids double-reading on blob miss).
     val tempFile = File(blobsDirectory, ".tmp-${UUID.randomUUID()}")
+    synchronized(blobLock) { activeStagingTempNames.add(tempFile.name) }
     try {
       val (copiedHash, copiedSize) = streamBoundedToFile(
         openInput = { FileInputStream(sourceFile) },
         destination = tempFile,
         blobsDirectory = blobsDirectory,
       )
+      if (copiedSize == fileLength) {
+        synchronized(textureFileHashCacheLock) {
+          textureFileHashCache[statCacheKey] = copiedHash
+        }
+      }
       val finalBlob = File(blobsDirectory, "$copiedHash$TEXTURE_FILE_SUFFIX")
       installBlobAndLink(tempFile, finalBlob, copiedSize, destination, blobsDirectory)
     } finally {
+      synchronized(blobLock) { activeStagingTempNames.remove(tempFile.name) }
       if (tempFile.exists()) {
         tempFile.delete()
       }
     }
+  }
+
+  private fun statTextureFile(sourceFile: File): Pair<String, Long>? {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+      try {
+        val st = Os.stat(sourceFile.path)
+        if ((st.st_mode and 0xF000) != 0x8000) return null
+        val mt = st.st_mtim
+        val ct = st.st_ctim
+        val key = if (mt.tv_nsec != 0L || ct.tv_nsec != 0L) {
+          "S:${st.st_dev}:${st.st_ino}:${st.st_size}:${mt.tv_sec}:${mt.tv_nsec}:${ct.tv_sec}:${ct.tv_nsec}"
+        } else {
+          "P:${sourceFile.absolutePath}:${st.st_size}:${mt.tv_sec}:${ct.tv_sec}"
+        }
+        return key to st.st_size
+      } catch (_: android.system.ErrnoException) {
+        return null
+      } catch (_: Throwable) {
+        // Fallback for JVM unit tests.
+      }
+    }
+    if (!sourceFile.isFile || !sourceFile.canRead()) return null
+    val len = sourceFile.length()
+    return "F:${sourceFile.absolutePath}|$len|${sourceFile.lastModified()}" to len
   }
 
   @Throws(IOException::class, TextureStorageException::class)
@@ -1628,6 +1938,7 @@ internal object OpenGlWallpaperConfigurationStore {
       throw TextureStorageException("Texture URI must be a readable content URI.")
     }
     val tempFile = File(blobsDirectory, ".tmp-${UUID.randomUUID()}")
+    synchronized(blobLock) { activeStagingTempNames.add(tempFile.name) }
     try {
       val (hashHex, size) = streamBoundedToFile(
         openInput = {
@@ -1640,29 +1951,11 @@ internal object OpenGlWallpaperConfigurationStore {
       val blobFile = File(blobsDirectory, "$hashHex$TEXTURE_FILE_SUFFIX")
       installBlobAndLink(tempFile, blobFile, size, destination, blobsDirectory)
     } finally {
+      synchronized(blobLock) { activeStagingTempNames.remove(tempFile.name) }
       if (tempFile.exists()) {
         tempFile.delete()
       }
     }
-  }
-
-  @Throws(IOException::class, TextureStorageException::class)
-  private fun hashBoundedFile(sourceFile: File): Pair<String, Long> {
-    val digest = MessageDigest.getInstance("SHA-256")
-    val buffer = ByteArray(TEXTURE_READ_BUFFER_SIZE)
-    var total = 0L
-    FileInputStream(sourceFile).use { input ->
-      while (true) {
-        val read = input.read(buffer)
-        if (read < 0) break
-        total += read.toLong()
-        if (total > ShaderProgramValidator.MAX_TEXTURE_SOURCE_BYTES) {
-          throw TextureStorageException("Texture source exceeds the configured byte limit.")
-        }
-        digest.update(buffer, 0, read)
-      }
-    }
-    return bytesToHex(digest.digest()) to total
   }
 
   @Throws(IOException::class, TextureStorageException::class)
@@ -1741,11 +2034,8 @@ internal object OpenGlWallpaperConfigurationStore {
   }
 
   private fun linkOrCopyTexture(blobFile: File, destination: File) {
-    try {
-      Os.link(blobFile.absolutePath, destination.absolutePath)
+    if (HardlinkSupport.tryLink(blobFile, destination)) {
       return
-    } catch (_: Throwable) {
-      // Fall back to a fast copy if hardlinks are restricted on this filesystem.
     }
     FileInputStream(blobFile).use { input ->
       FileOutputStream(destination).use { output ->
@@ -1759,10 +2049,20 @@ internal object OpenGlWallpaperConfigurationStore {
     }
   }
 
-  private fun pruneUnreferencedBlobsLocked(blobsDirectory: File, keep: File) {
-    val blobs = blobsDirectory.listFiles { file ->
-      file.isFile && file.name.endsWith(TEXTURE_FILE_SUFFIX)
-    } ?: return
+  internal fun pruneUnreferencedBlobsLocked(blobsDirectory: File, keep: File) {
+    val entries = blobsDirectory.listFiles() ?: return
+    val nowMs = System.currentTimeMillis()
+    val blobs = ArrayList<File>(entries.size)
+    for (file in entries) {
+      if (!file.isFile) continue
+      if (file.name.startsWith(".tmp-")) {
+        if (file.name !in activeStagingTempNames && nowMs - file.lastModified() > ABANDONED_TEMP_BLOB_AGE_MS) {
+          file.delete()
+        }
+      } else if (file.name.endsWith(TEXTURE_FILE_SUFFIX)) {
+        blobs.add(file)
+      }
+    }
     if (blobs.size <= MAX_CACHED_UNREFERENCED_BLOBS) {
       return
     }
@@ -1776,6 +2076,8 @@ internal object OpenGlWallpaperConfigurationStore {
       .take(unreferenced.size - MAX_CACHED_UNREFERENCED_BLOBS)
       .forEach { it.delete() }
   }
+
+  private const val ABANDONED_TEMP_BLOB_AGE_MS = 60_000L
 
   private const val DEFAULT_FRAGMENT_SHADER = """
     precision mediump float;

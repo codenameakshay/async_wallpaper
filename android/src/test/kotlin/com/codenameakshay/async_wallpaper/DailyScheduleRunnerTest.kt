@@ -225,7 +225,7 @@ class DailyScheduleRunnerTest {
     var finished = 0
     var enqueued = false
     dispatchDailyScheduleBroadcast(
-      execute = { queued = it }, deadline = { timedOut = it },
+      execute = { queued = it }, deadline = { timedOut = it; null },
       enqueueRecovery = { enqueued = true }, finish = { finished++ },
     )
 
@@ -303,7 +303,7 @@ class DailyScheduleRunnerTest {
     var finished = 0
     runCatching {
       dispatchDailyScheduleBroadcast(
-        execute = { error("executor stopped") }, deadline = { timedOut = it },
+        execute = { error("executor stopped") }, deadline = { timedOut = it; null },
         enqueueRecovery = {}, finish = { finished++ },
       )
     }
@@ -415,7 +415,7 @@ class DailyScheduleRunnerTest {
     val finishes = java.util.concurrent.atomic.AtomicInteger()
     try {
       dispatchDailyScheduleBroadcast(
-        execute = { executor.execute(it) }, deadline = { timeout = it },
+        execute = { executor.execute(it) }, deadline = { timeout = it; null },
         enqueueRecovery = { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) },
         finish = { finishes.incrementAndGet(); completed.countDown() },
       )

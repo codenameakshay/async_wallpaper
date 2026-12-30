@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:collection';
+
 import 'package:async_wallpaper/pigeon_impl_api.dart';
 import 'package:flutter/foundation.dart';
 
@@ -28,15 +31,25 @@ class AsyncWallpaper {
   static const int _flagForbidden = 1;
   static const int _flagHex = 2;
   static const int _flagHost = 4;
+  static const int _flagPathStop = 8;
+  static const int _flagQueryStop = 16;
+  static const int _flagFragStop = 32;
+  static const int _flagContentStop = 64;
   static final Uint8List _asciiFlags = _buildAsciiFlags();
 
   static Uint8List _buildAsciiFlags() {
     final table = Uint8List(128);
     // ASCII controls (0x00..0x1F), space (0x20), and DEL (0x7F).
+    const forbiddenMask =
+        _flagForbidden |
+        _flagPathStop |
+        _flagQueryStop |
+        _flagFragStop |
+        _flagContentStop;
     for (var i = 0; i <= 0x20; i++) {
-      table[i] = _flagForbidden;
+      table[i] = forbiddenMask;
     }
-    table[0x7f] = _flagForbidden;
+    table[0x7f] = forbiddenMask;
     // Characters that java.net.URI rejects anywhere in the URL plus '\'.
     const forbidden = <int>[
       0x22, // "
@@ -50,8 +63,17 @@ class AsyncWallpaper {
       0x7d, // }
     ];
     for (final c in forbidden) {
-      table[c] = _flagForbidden;
+      table[c] = forbiddenMask;
     }
+    // Special stop characters for single-check section loops.
+    table[0x25] |= _flagPathStop | _flagQueryStop | _flagFragStop; // %
+    table[0x5b] |= _flagPathStop | _flagContentStop; // [
+    table[0x5d] |= _flagPathStop | _flagContentStop; // ]
+    table[0x3f] |= _flagPathStop | _flagContentStop; // ?
+    table[0x23] |=
+        _flagPathStop | _flagQueryStop | _flagFragStop | _flagContentStop; // #
+    table[0x2f] |= _flagContentStop; // /
+
     for (var c = 0x30; c <= 0x39; c++) {
       table[c] |= _flagHex | _flagHost;
     }
@@ -77,7 +99,21 @@ class AsyncWallpaper {
     api: _api,
   );
   static WallpaperClient _client = _defaultClient;
+  static Future<bool> Function(StaticWallpaperRequest)? _debugPrewarmHandler;
+  static Future<String>? _cachedPlatformVersionFuture;
+  static TargetPlatform? _cachedPlatformVersionPlatform;
   static Future<MaterialYouSupport>? _cachedMaterialYouSupportFuture;
+  static Future<MaterialYouSupport>? _inFlightMaterialYouSupportFuture;
+  static String? _lastValidFragmentShader;
+
+  static final Future<MaterialYouSupport> _unsupportedMaterialYouFuture =
+      Future<MaterialYouSupport>.value(
+        const MaterialYouSupport(
+          isSupported: false,
+          androidVersion: 'Unsupported on this platform',
+          sdkInt: 0,
+        ),
+      );
 
   static bool get _isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -109,41 +145,86 @@ class AsyncWallpaper {
   /// The host platform version.
   ///
   /// This retains the legacy channel behavior and can throw a platform error.
-  static Future<String> get platformVersion => _api.getPlatformVersion();
+  static Future<String> get platformVersion {
+    if (!_isAndroid && !_isIOS) {
+      return _api.getPlatformVersion();
+    }
+    final platform = defaultTargetPlatform;
+    final cached = _cachedPlatformVersionFuture;
+    if (cached != null && _cachedPlatformVersionPlatform == platform) {
+      return cached;
+    }
+    final future = _api.getPlatformVersion();
+    _cachedPlatformVersionPlatform = platform;
+    _cachedPlatformVersionFuture = future;
+    future.then<void>(
+      (_) {},
+      onError: (_) {
+        if (identical(_cachedPlatformVersionFuture, future)) {
+          _cachedPlatformVersionFuture = null;
+          _cachedPlatformVersionPlatform = null;
+        }
+      },
+    );
+    return future;
+  }
 
   /// Overrides the platform client for tests.
   @visibleForTesting
   static void debugSetClient(WallpaperClient client) {
     _client = client;
-    _cachedMaterialYouSupportFuture = null;
+    _debugPrewarmHandler = null;
+    _clearCaches();
+  }
+
+  /// Overrides [prewarmWallpaper] in tests without changing [WallpaperClient].
+  @visibleForTesting
+  static void debugSetPrewarmHandler(
+    Future<bool> Function(StaticWallpaperRequest)? handler,
+  ) {
+    _debugPrewarmHandler = handler;
   }
 
   /// Restores the default platform client after a test override.
   @visibleForTesting
   static void debugResetClient() {
     _client = _defaultClient;
+    _debugPrewarmHandler = null;
+    _clearCaches();
+  }
+
+  static void _clearCaches() {
+    _cachedPlatformVersionFuture = null;
+    _cachedPlatformVersionPlatform = null;
     _cachedMaterialYouSupportFuture = null;
+    _inFlightMaterialYouSupportFuture = null;
+    _lastValidFragmentShader = null;
   }
 
   /// Returns Material You availability on Android.
   static Future<MaterialYouSupport> checkMaterialYouSupport() {
     if (!_isAndroid) {
-      return Future<MaterialYouSupport>.value(
-        const MaterialYouSupport(
-          isSupported: false,
-          androidVersion: 'Unsupported on this platform',
-          sdkInt: 0,
-        ),
-      );
+      return _unsupportedMaterialYouFuture;
     }
     final cached = _cachedMaterialYouSupportFuture;
     if (cached != null) {
       return cached;
     }
-    return _fetchMaterialYouSupport();
+    final inFlight = _inFlightMaterialYouSupportFuture;
+    if (inFlight != null) {
+      return inFlight;
+    }
+    final completer = Completer<MaterialYouSupport>();
+    final future = completer.future;
+    _inFlightMaterialYouSupportFuture = future;
+    _fetchMaterialYouSupport(completer, future);
+    return future;
   }
 
-  static Future<MaterialYouSupport> _fetchMaterialYouSupport() async {
+  static Future<void> _fetchMaterialYouSupport(
+    Completer<MaterialYouSupport> completer,
+    Future<MaterialYouSupport> token,
+  ) async {
     try {
       final data = await _api.checkMaterialYouSupport();
       final result = MaterialYouSupport(
@@ -151,16 +232,24 @@ class AsyncWallpaper {
         androidVersion: data.androidVersion ?? 'Unknown',
         sdkInt: data.sdkInt ?? 0,
       );
-      _cachedMaterialYouSupportFuture = Future<MaterialYouSupport>.value(
-        result,
-      );
-      return result;
+      if (identical(_inFlightMaterialYouSupportFuture, token)) {
+        _cachedMaterialYouSupportFuture = Future<MaterialYouSupport>.value(
+          result,
+        );
+      }
+      completer.complete(result);
     } catch (_) {
-      return const MaterialYouSupport(
-        isSupported: false,
-        androidVersion: 'Unknown',
-        sdkInt: 0,
+      completer.complete(
+        const MaterialYouSupport(
+          isSupported: false,
+          androidVersion: 'Unknown',
+          sdkInt: 0,
+        ),
       );
+    } finally {
+      if (identical(_inFlightMaterialYouSupportFuture, token)) {
+        _inFlightMaterialYouSupportFuture = null;
+      }
     }
   }
 
@@ -184,21 +273,60 @@ class AsyncWallpaper {
   /// confirmed.
   static Future<WallpaperOperationResult> applyWallpaper(
     StaticWallpaperRequest request,
-  ) async {
+  ) {
     if (!_isAndroid) {
-      return _unsupportedOperation(request.target);
+      return Future<WallpaperOperationResult>.value(
+        _unsupportedOperation(request.target),
+      );
     }
 
     final validationError = _validateSource(request.source, label: 'Wallpaper');
     if (validationError != null) {
-      return _invalidOperation(request.target, validationError);
+      return Future<WallpaperOperationResult>.value(
+        _invalidOperation(request.target, validationError),
+      );
     }
 
-    return _runOperation(
-      target: request.target,
-      operation: 'applying wallpaper',
-      call: () => _client.applyWallpaper(request),
-    );
+    try {
+      return _guardOperationFuture(
+        _client.applyWallpaper(request),
+        target: request.target,
+        operation: 'applying wallpaper',
+      );
+    } catch (error) {
+      return Future<WallpaperOperationResult>.value(
+        _unknownOperation(request.target, 'applying wallpaper', error),
+      );
+    }
+  }
+
+  /// Pre-fetches, decodes, transforms, and caches a static wallpaper stream on
+  /// Android so a subsequent [applyWallpaper] call can skip source loading and
+  /// encoding.
+  ///
+  /// Returns `true` when the wallpaper was prepared and cached, or `false` on
+  /// unsupported platforms, invalid inputs, or if preparation failed.
+  static Future<bool> prewarmWallpaper(StaticWallpaperRequest request) async {
+    if (!_isAndroid) {
+      return false;
+    }
+    final validationError = _validateSource(request.source, label: 'Wallpaper');
+    if (validationError != null) {
+      return false;
+    }
+    try {
+      final override = _debugPrewarmHandler;
+      if (override != null) {
+        return await override(request);
+      }
+      final client = _client;
+      final api = client is PigeonWallpaperClient ? client.internalApi : _api;
+      return await api.prewarmWallpaper(
+        staticWallpaperRequestToWireData(request),
+      );
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Prepares a video live wallpaper without claiming that it has been set.
@@ -208,49 +336,73 @@ class AsyncWallpaper {
   /// Android confirmation UI.
   static Future<WallpaperOperationResult> setVideoWallpaper(
     VideoWallpaperRequest request,
-  ) async {
+  ) {
     if (!_isAndroid) {
-      return _unsupportedOperation(request.target);
+      return Future<WallpaperOperationResult>.value(
+        _unsupportedOperation(request.target),
+      );
     }
 
     final unsupportedScale = _unsupportedVideoScale(request);
     if (unsupportedScale != null) {
-      return unsupportedScale;
+      return Future<WallpaperOperationResult>.value(unsupportedScale);
     }
     final validationError = _validateVideoWallpaperRequest(request);
     if (validationError != null) {
-      return _invalidOperation(request.target, validationError);
+      return Future<WallpaperOperationResult>.value(
+        _invalidOperation(request.target, validationError),
+      );
     }
 
-    return _runOperation(
-      target: request.target,
-      operation: 'preparing video wallpaper',
-      call: () => _client.prepareVideoWallpaper(request),
-    );
+    try {
+      return _guardOperationFuture(
+        _client.prepareVideoWallpaper(request),
+        target: request.target,
+        operation: 'preparing video wallpaper',
+      );
+    } catch (error) {
+      return Future<WallpaperOperationResult>.value(
+        _unknownOperation(request.target, 'preparing video wallpaper', error),
+      );
+    }
   }
 
   /// Opens Android's live-wallpaper preview flow for a video request.
   static Future<WallpaperOperationResult> openLiveWallpaperPreview(
     VideoWallpaperRequest request,
-  ) async {
+  ) {
     if (!_isAndroid) {
-      return _unsupportedOperation(request.target);
+      return Future<WallpaperOperationResult>.value(
+        _unsupportedOperation(request.target),
+      );
     }
 
     final unsupportedScale = _unsupportedVideoScale(request);
     if (unsupportedScale != null) {
-      return unsupportedScale;
+      return Future<WallpaperOperationResult>.value(unsupportedScale);
     }
     final validationError = _validateVideoWallpaperRequest(request);
     if (validationError != null) {
-      return _invalidOperation(request.target, validationError);
+      return Future<WallpaperOperationResult>.value(
+        _invalidOperation(request.target, validationError),
+      );
     }
 
-    return _runOperation(
-      target: request.target,
-      operation: 'opening live wallpaper preview',
-      call: () => _client.openLiveWallpaperPreview(request),
-    );
+    try {
+      return _guardOperationFuture(
+        _client.openLiveWallpaperPreview(request),
+        target: request.target,
+        operation: 'opening live wallpaper preview',
+      );
+    } catch (error) {
+      return Future<WallpaperOperationResult>.value(
+        _unknownOperation(
+          request.target,
+          'opening live wallpaper preview',
+          error,
+        ),
+      );
+    }
   }
 
   /// Applies a shader-based OpenGL live wallpaper.
@@ -262,21 +414,35 @@ class AsyncWallpaper {
   /// If the check cannot run, Android skips it and opens the preview.
   static Future<WallpaperOperationResult> setOpenGlLiveWallpaper(
     OpenGlLiveWallpaperRequest request,
-  ) async {
+  ) {
     if (!_isAndroid) {
-      return _unsupportedOperation(request.target);
+      return Future<WallpaperOperationResult>.value(
+        _unsupportedOperation(request.target),
+      );
     }
 
     final validationError = _validateOpenGlWallpaperRequest(request);
     if (validationError != null) {
-      return _invalidOperation(request.target, validationError);
+      return Future<WallpaperOperationResult>.value(
+        _invalidOperation(request.target, validationError),
+      );
     }
 
-    return _runOperation(
-      target: request.target,
-      operation: 'setting OpenGL live wallpaper',
-      call: () => _client.applyOpenGlWallpaper(request),
-    );
+    try {
+      return _guardOperationFuture(
+        _client.applyOpenGlWallpaper(request),
+        target: request.target,
+        operation: 'setting OpenGL live wallpaper',
+      );
+    } catch (error) {
+      return Future<WallpaperOperationResult>.value(
+        _unknownOperation(
+          request.target,
+          'setting OpenGL live wallpaper',
+          error,
+        ),
+      );
+    }
   }
 
   /// Reports which screens show this app's OpenGL live wallpaper, and the
@@ -444,9 +610,18 @@ class AsyncWallpaper {
 
     var hasInvalidUrl = false;
     final sourceDataList = List<RotationSourceData?>.filled(count, null);
+    HashMap<String, RotationSourceData>? seenValidUrls;
     for (var i = 0; i < count; i++) {
       final entry = sources[i];
       final raw = entry.source;
+      final isUrl = entry.sourceType == WallpaperSourceType.url;
+      if (isUrl && !hasInvalidUrl && seenValidUrls != null) {
+        final cached = seenValidUrls[raw];
+        if (cached != null) {
+          sourceDataList[i] = cached;
+          continue;
+        }
+      }
       if (_isBlank(raw)) {
         return const WallpaperResult.failure(
           WallpaperError(
@@ -455,16 +630,18 @@ class AsyncWallpaper {
           ),
         );
       }
-      if (!hasInvalidUrl &&
-          entry.sourceType == WallpaperSourceType.url &&
-          !_isHttpsUrl(raw)) {
+      if (!hasInvalidUrl && isUrl && !_isHttpsUrl(raw)) {
         hasInvalidUrl = true;
       }
       if (!hasInvalidUrl) {
-        sourceDataList[i] = RotationSourceData(
+        final item = RotationSourceData(
           source: raw,
           sourceType: rotationSourceTypeToData(entry.sourceType),
         );
+        sourceDataList[i] = item;
+        if (isUrl && count >= 4) {
+          (seenValidUrls ??= HashMap<String, RotationSourceData>())[raw] = item;
+        }
       }
     }
     if (hasInvalidUrl) {
@@ -617,6 +794,7 @@ class AsyncWallpaper {
     // blank source, and HTTPS URL while building the Pigeon entry list.
     final seenMinutes = Uint8List(180); // 180 * 8 = 1440 minutes
     final entryDataList = List<DailyScheduleEntryData?>.filled(count, null);
+    HashMap<String, RotationSourceData>? seenValidUrls;
     // Preserves error precedence: 2=duplicate, 3=blank, 4=invalidUrl (range returns immediately).
     var errorPriority = 0;
     for (var i = 0; i < count; i++) {
@@ -640,22 +818,37 @@ class AsyncWallpaper {
         seenMinutes[byteIndex] |= bitMask;
       }
       final raw = entry.source.source;
+      final isUrl = entry.source.sourceType == WallpaperSourceType.url;
+      RotationSourceData? cachedSourceData;
+      if (errorPriority == 0 && isUrl && seenValidUrls != null) {
+        cachedSourceData = seenValidUrls[raw];
+      }
+      if (cachedSourceData != null) {
+        entryDataList[i] = DailyScheduleEntryData(
+          minuteOfDay: minute,
+          source: cachedSourceData,
+        );
+        continue;
+      }
       if (errorPriority == 0 || errorPriority > 3) {
         if (_isBlank(raw)) {
           errorPriority = 3;
-        } else if (errorPriority == 0 &&
-            entry.source.sourceType == WallpaperSourceType.url &&
-            !_isHttpsUrl(raw)) {
+        } else if (errorPriority == 0 && isUrl && !_isHttpsUrl(raw)) {
           errorPriority = 4;
         }
       }
       if (errorPriority == 0) {
+        final sourceData = RotationSourceData(
+          source: raw,
+          sourceType: rotationSourceTypeToData(entry.source.sourceType),
+        );
+        if (isUrl && count >= 4) {
+          (seenValidUrls ??= HashMap<String, RotationSourceData>())[raw] =
+              sourceData;
+        }
         entryDataList[i] = DailyScheduleEntryData(
           minuteOfDay: minute,
-          source: RotationSourceData(
-            source: raw,
-            sourceType: rotationSourceTypeToData(entry.source.sourceType),
-          ),
+          source: sourceData,
         );
       }
     }
@@ -768,21 +961,50 @@ class AsyncWallpaper {
     }
   }
 
+  static WallpaperOperationResult _identityOperationResult(
+    WallpaperOperationResult result,
+  ) => result;
+
+  static WallpaperOperationResult _unknownOperation(
+    WallpaperTarget target,
+    String operation,
+    Object error,
+  ) {
+    return _localResult(
+      target,
+      status: WallpaperOperationStatus.failed,
+      targetStatus: WallpaperTargetStatus.failed,
+      errorCode: 'unknown',
+      errorMessage: 'Unexpected exception while $operation.',
+      errorDetails: error.toString(),
+    );
+  }
+
+  static Future<WallpaperOperationResult> _guardOperationFuture(
+    Future<WallpaperOperationResult> future, {
+    required WallpaperTarget target,
+    required String operation,
+  }) {
+    return future.then<WallpaperOperationResult>(
+      _identityOperationResult,
+      onError: (Object error) => _unknownOperation(target, operation, error),
+    );
+  }
+
   static Future<WallpaperOperationResult> _runOperation({
     required WallpaperTarget target,
     required String operation,
     required Future<WallpaperOperationResult> Function() call,
-  }) async {
+  }) {
     try {
-      return await call();
+      return _guardOperationFuture(
+        call(),
+        target: target,
+        operation: operation,
+      );
     } catch (error) {
-      return _localResult(
-        target,
-        status: WallpaperOperationStatus.failed,
-        targetStatus: WallpaperTargetStatus.failed,
-        errorCode: 'unknown',
-        errorMessage: 'Unexpected exception while $operation.',
-        errorDetails: error.toString(),
+      return Future<WallpaperOperationResult>.value(
+        _unknownOperation(target, operation, error),
       );
     }
   }
@@ -890,11 +1112,14 @@ class AsyncWallpaper {
     OpenGlLiveWallpaperRequest request,
   ) {
     final shader = request.fragmentShader;
-    if (_isBlank(shader)) {
-      return 'Fragment shader cannot be empty.';
-    }
-    if (_exceedsUtf8Bytes(shader, _maxFragmentShaderBytes)) {
-      return 'Fragment shader must not exceed $_maxFragmentShaderBytes UTF-8 bytes.';
+    if (!identical(shader, _lastValidFragmentShader)) {
+      if (_isBlank(shader)) {
+        return 'Fragment shader cannot be empty.';
+      }
+      if (_exceedsUtf8Bytes(shader, _maxFragmentShaderBytes)) {
+        return 'Fragment shader must not exceed $_maxFragmentShaderBytes UTF-8 bytes.';
+      }
+      _lastValidFragmentShader = shader;
     }
     if (request.frameRate < 1 || request.frameRate > 60) {
       return 'Frame rate must be between 1 and 60.';
@@ -931,14 +1156,18 @@ class AsyncWallpaper {
     final maxExtra = maxBytes - len;
     var extra = 0;
     var i = 0;
-    final fastLimit = len - 3;
-    while (i < fastLimit) {
+    final fastLimit8 = len - 7;
+    while (i < fastLimit8) {
       if ((value.codeUnitAt(i) |
               value.codeUnitAt(i + 1) |
               value.codeUnitAt(i + 2) |
-              value.codeUnitAt(i + 3)) <=
+              value.codeUnitAt(i + 3) |
+              value.codeUnitAt(i + 4) |
+              value.codeUnitAt(i + 5) |
+              value.codeUnitAt(i + 6) |
+              value.codeUnitAt(i + 7)) <=
           0x7f) {
-        i += 4;
+        i += 8;
         continue;
       }
       final unit = value.codeUnitAt(i);
@@ -1097,6 +1326,21 @@ class AsyncWallpaper {
     return false;
   }
 
+  // Validates a non-ASCII code unit at [index], returning 2 for a valid
+  // UTF-16 surrogate pair, 1 for a valid BMP non-ASCII code unit, or 0 when
+  // invalid (C1 control, Unicode separator, or unpaired surrogate).
+  static int _nonAsciiAdvance(String value, int index, int len, int c) {
+    if (c >= 0xd800 && c <= 0xdfff) {
+      if (c <= 0xdbff &&
+          index + 1 < len &&
+          (value.codeUnitAt(index + 1) & 0xfc00) == 0xdc00) {
+        return 2;
+      }
+      return 0;
+    }
+    return _isInvalidNonAsciiCodeUnit(c) ? 0 : 1;
+  }
+
   static bool _isHttpsUrl(String value) {
     final len = value.length;
     if (len <= 8) {
@@ -1152,11 +1396,16 @@ class AsyncWallpaper {
             // [
             return false;
           }
-        } else if (_isInvalidNonAsciiCodeUnit(c)) {
-          return false;
+          hostLen += 1;
+          i += 1;
+        } else {
+          final step = _nonAsciiAdvance(value, i, len, c);
+          if (step == 0) {
+            return false;
+          }
+          hostLen += step;
+          i += step;
         }
-        hostLen += 1;
-        i += 1;
       }
       if (!closed || hostLen == 0) {
         return false;
@@ -1183,6 +1432,8 @@ class AsyncWallpaper {
 
     // Remaining authority (hostname + optional port, or IPv6 optional port).
     if (section == 0) {
+      var labelLen = 0;
+      var prevHostChar = 0;
       while (i < len) {
         final c = value.codeUnitAt(i);
         if (c == 0x2f) {
@@ -1214,6 +1465,9 @@ class AsyncWallpaper {
               return false;
             }
             portDigits += 1;
+            if (portDigits > 5) {
+              return false;
+            }
             port = port * 10 + (c - 0x30);
             if (port > 65535) {
               return false;
@@ -1223,77 +1477,171 @@ class AsyncWallpaper {
           } else if (c == 0x25) {
             return false;
           } else {
+            if (c == 0x2e) {
+              // Reject empty labels (".", "..", ".a", "a..b") and trailing '-'.
+              if (labelLen == 0 || prevHostChar == 0x2d) {
+                return false;
+              }
+              labelLen = 0;
+            } else if (c == 0x2d) {
+              // Reject leading '-' in any hostname label.
+              if (labelLen == 0) {
+                return false;
+              }
+              labelLen += 1;
+            } else {
+              labelLen += 1;
+            }
+            prevHostChar = c;
             hostLen += 1;
             if ((f & _flagHost) == 0) {
               needsUriParse = true;
             }
           }
+          i += 1;
         } else {
-          if (_isInvalidNonAsciiCodeUnit(c) || inPort) {
+          if (inPort) {
             return false;
           }
-          hostLen += 1;
+          final step = _nonAsciiAdvance(value, i, len, c);
+          if (step == 0) {
+            return false;
+          }
+          labelLen += step;
+          prevHostChar = c;
+          hostLen += step;
           needsUriParse = true;
+          i += step;
         }
-        i += 1;
       }
-      if (hostLen == 0) {
+      if (hostLen == 0 || prevHostChar == 0x2d) {
         return false;
       }
-      if (inPort) {
-        if (portDigits > 0) {
-          if (port == 0 || port > 65535) {
-            return false;
-          }
-        } else {
-          needsUriParse = true;
-        }
+      if (inPort && (portDigits == 0 || port == 0 || port > 65535)) {
+        return false;
       }
     }
 
-    // Path (section 1), query (section 2), and fragment (section 3).
-    while (i < len) {
-      final c = value.codeUnitAt(i);
-      if (c < 128) {
-        if ((flags[c] & _flagForbidden) != 0) {
-          return false;
-        }
-        if (c == 0x25) {
-          if (i + 2 >= len) {
-            return false;
-          }
-          final h1 = value.codeUnitAt(i + 1);
-          final h2 = value.codeUnitAt(i + 2);
-          if (h1 >= 128 ||
-              h2 >= 128 ||
-              (flags[h1] & _flagHex) == 0 ||
-              (flags[h2] & _flagHex) == 0) {
-            return false;
-          }
-          i += 3;
-          continue;
-        }
-        if (section == 1) {
-          if (c == 0x5b || c == 0x5d) {
-            return false;
+    // Path (section 1): fused single-flag ASCII fast-path.
+    if (section == 1) {
+      while (i < len) {
+        final c = value.codeUnitAt(i);
+        if (c < 128) {
+          final f = flags[c];
+          if ((f & _flagPathStop) == 0) {
+            i += 1;
+            continue;
           }
           if (c == 0x3f) {
             section = 2;
-          } else if (c == 0x23) {
-            section = 3;
+            i += 1;
+            break;
           }
-        } else if (section == 2) {
           if (c == 0x23) {
             section = 3;
+            i += 1;
+            break;
           }
-        } else if (c == 0x23) {
-          // A second '#' is rejected by java.net.URI.
+          if (c == 0x25) {
+            if (i + 2 >= len) {
+              return false;
+            }
+            final h1 = value.codeUnitAt(i + 1);
+            final h2 = value.codeUnitAt(i + 2);
+            if (h1 >= 128 ||
+                h2 >= 128 ||
+                (flags[h1] & _flagHex) == 0 ||
+                (flags[h2] & _flagHex) == 0) {
+              return false;
+            }
+            i += 3;
+            continue;
+          }
+          // Forbidden char or '[' / ']' in path.
           return false;
         }
-      } else if (_isInvalidNonAsciiCodeUnit(c)) {
-        return false;
+        final step = _nonAsciiAdvance(value, i, len, c);
+        if (step == 0) {
+          return false;
+        }
+        i += step;
       }
-      i += 1;
+    }
+
+    // Query (section 2): fused single-flag ASCII fast-path.
+    if (section == 2) {
+      while (i < len) {
+        final c = value.codeUnitAt(i);
+        if (c < 128) {
+          final f = flags[c];
+          if ((f & _flagQueryStop) == 0) {
+            i += 1;
+            continue;
+          }
+          if (c == 0x23) {
+            section = 3;
+            i += 1;
+            break;
+          }
+          if (c == 0x25) {
+            if (i + 2 >= len) {
+              return false;
+            }
+            final h1 = value.codeUnitAt(i + 1);
+            final h2 = value.codeUnitAt(i + 2);
+            if (h1 >= 128 ||
+                h2 >= 128 ||
+                (flags[h1] & _flagHex) == 0 ||
+                (flags[h2] & _flagHex) == 0) {
+              return false;
+            }
+            i += 3;
+            continue;
+          }
+          return false;
+        }
+        final step = _nonAsciiAdvance(value, i, len, c);
+        if (step == 0) {
+          return false;
+        }
+        i += step;
+      }
+    }
+
+    // Fragment (section 3): fused single-flag ASCII fast-path.
+    if (section == 3) {
+      while (i < len) {
+        final c = value.codeUnitAt(i);
+        if (c < 128) {
+          final f = flags[c];
+          if ((f & _flagFragStop) == 0) {
+            i += 1;
+            continue;
+          }
+          if (c == 0x25) {
+            if (i + 2 >= len) {
+              return false;
+            }
+            final h1 = value.codeUnitAt(i + 1);
+            final h2 = value.codeUnitAt(i + 2);
+            if (h1 >= 128 ||
+                h2 >= 128 ||
+                (flags[h1] & _flagHex) == 0 ||
+                (flags[h2] & _flagHex) == 0) {
+              return false;
+            }
+            i += 3;
+            continue;
+          }
+          // Forbidden char or second '#' (rejected by java.net.URI).
+          return false;
+        }
+        final step = _nonAsciiAdvance(value, i, len, c);
+        if (step == 0) {
+          return false;
+        }
+        i += step;
+      }
     }
 
     if (!needsUriParse) {
@@ -1314,14 +1662,113 @@ class AsyncWallpaper {
   }
 
   static bool _isContentUri(String value) {
-    final trimmed = value.trim();
-    if (trimmed.isEmpty || trimmed != value) {
+    final len = value.length;
+    // "content://" is 10 chars and requires a non-empty authority host.
+    if (len <= 10) {
       return false;
     }
-    final uri = Uri.tryParse(value);
-    return uri != null &&
-        uri.scheme.toLowerCase() == 'content' &&
-        uri.host.isNotEmpty;
+    if ((value.codeUnitAt(0) | 0x20) != 0x63 || // c
+        (value.codeUnitAt(1) | 0x20) != 0x6f || // o
+        (value.codeUnitAt(2) | 0x20) != 0x6e || // n
+        (value.codeUnitAt(3) | 0x20) != 0x74 || // t
+        (value.codeUnitAt(4) | 0x20) != 0x65 || // e
+        (value.codeUnitAt(5) | 0x20) != 0x6e || // n
+        (value.codeUnitAt(6) | 0x20) != 0x74 || // t
+        value.codeUnitAt(7) != 0x3a || // :
+        value.codeUnitAt(8) != 0x2f || // /
+        value.codeUnitAt(9) != 0x2f) {
+      // /
+      return false;
+    }
+    if (value.codeUnitAt(len - 1) == 0xfeff) {
+      return false;
+    }
+
+    final flags = _asciiFlags;
+    var i = 10;
+    var hostLen = 0;
+    var inPort = false;
+    var seenAt = false;
+    var port = 0;
+    var portDigits = 0;
+
+    // Authority: optional userinfo@ + non-empty host + optional :port.
+    while (i < len) {
+      final c = value.codeUnitAt(i);
+      if (c < 128) {
+        final f = flags[c];
+        if ((f & _flagContentStop) != 0) {
+          if (c == 0x2f || c == 0x3f || c == 0x23) {
+            i += 1;
+            break;
+          }
+          return false;
+        }
+        if (c == 0x40) {
+          // '@' splits Android multi-user authority (e.g. content://0@media/...).
+          if (seenAt) {
+            return false;
+          }
+          seenAt = true;
+          hostLen = 0;
+          inPort = false;
+          port = 0;
+          portDigits = 0;
+        } else if (c == 0x3a) {
+          if (inPort) {
+            return false;
+          }
+          inPort = true;
+        } else if (inPort) {
+          if (c < 0x30 || c > 0x39) {
+            return false;
+          }
+          portDigits += 1;
+          if (portDigits > 5) {
+            return false;
+          }
+          port = port * 10 + (c - 0x30);
+          if (port > 65535) {
+            return false;
+          }
+        } else {
+          hostLen += 1;
+        }
+        i += 1;
+      } else {
+        if (inPort) {
+          return false;
+        }
+        final step = _nonAsciiAdvance(value, i, len, c);
+        if (step == 0) {
+          return false;
+        }
+        hostLen += step;
+        i += step;
+      }
+    }
+    if (hostLen == 0 || (inPort && portDigits == 0)) {
+      return false;
+    }
+
+    // Remainder (path/query/fragment): reject ASCII controls/spaces/DEL,
+    // Unicode separators, and unpaired surrogates.
+    while (i < len) {
+      final c = value.codeUnitAt(i);
+      if (c < 128) {
+        if (c <= 0x20 || c == 0x7f) {
+          return false;
+        }
+        i += 1;
+      } else {
+        final step = _nonAsciiAdvance(value, i, len, c);
+        if (step == 0) {
+          return false;
+        }
+        i += step;
+      }
+    }
+    return true;
   }
 
   static WallpaperResult _legacyResultFromOperation(

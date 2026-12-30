@@ -15,13 +15,17 @@ internal object DownloadImageFormat {
   data class Selection(val mimeType: String, val extension: String)
 
   /**
-   * Pre-download header gate: returns `true` only for missing/blank headers or `image/` MIME types
-   * (matching [choose]), and `false` for explicit non-image types such as `text/html`,
-   * `application/json`, `application/octet-stream`, or `video/`.
+   * Pre-download header gate: returns `true` only for missing/blank headers or supported `image/`
+   * MIME types (matching [choose]), and `false` for explicit non-image types such as `text/html`,
+   * `application/json`, `application/octet-stream`, `video/`, or known unsupported image subtypes
+   * (`image/svg+xml`, `image/x-icon`, `image/vnd.microsoft.icon`, `image/tiff`).
    */
   fun isAcceptableHttpContentType(httpContentType: String?): Boolean {
     val normalized = normalize(httpContentType) ?: return true
-    return normalized.startsWith("image/")
+    if (!normalized.startsWith("image/")) {
+      return false
+    }
+    return normalized !in UNSUPPORTED_IMAGE_SUBTYPES
   }
 
   fun choose(decodedMimeType: String?, httpContentType: String?): Selection? {
@@ -80,4 +84,13 @@ internal object DownloadImageFormat {
     if (LOGGABLE_MIME_TYPE.matches(normalized)) normalized else "<invalid>"
 
   private val LOGGABLE_MIME_TYPE = Regex("[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+")
+
+  private val UNSUPPORTED_IMAGE_SUBTYPES = setOf(
+    "image/svg+xml",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "image/x-ico",
+    "image/tiff",
+    "image/x-tiff",
+  )
 }

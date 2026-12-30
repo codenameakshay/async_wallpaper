@@ -12,7 +12,7 @@ import org.junit.Test
 class VideoStateMachineTest {
   @Test
   fun `all six event lifecycle sequences preserve player and state invariants`() {
-    val events = LifecycleEvent.entries
+    val events = LifecycleEvent.values()
     val sequenceCount = events.size.toLong().pow(MAX_SEQUENCE_LENGTH)
 
     repeat(sequenceCount.toInt()) { encodedSequence ->

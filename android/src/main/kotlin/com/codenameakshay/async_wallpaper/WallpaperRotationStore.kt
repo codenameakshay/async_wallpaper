@@ -2,7 +2,6 @@ package com.codenameakshay.async_wallpaper
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.core.content.edit
 import org.json.JSONArray
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -54,8 +53,11 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
     }
     val committed = commitWithRollback(editor, CONFIG_KEYS)
     if (committed) {
-      cachedSources = CachedSources(rawLocalSources, nonBlankSources)
-      cachedShuffleOrder = null
+      val stored = if (nonBlankSources.isEmpty()) null else config.copy(localSources = nonBlankSources)
+      val cache = storeCacheFor(prefs)
+      cache.sources = CachedSources(rawLocalSources, nonBlankSources)
+      cache.shuffleOrder = null
+      cache.config = if (stored != null) CachedConfig(rawLocalSources, nextGeneration, stored) else null
     }
     return committed
   }
@@ -65,11 +67,17 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
       return null
     }
     val localSourcesRaw = prefs.getString(KEY_LOCAL_SOURCES, null) ?: return null
+    val generation = getGeneration()
+    val cache = storeCacheFor(prefs)
+    val cachedConfig = cache.config
+    if (cachedConfig != null && cachedConfig.generation == generation && cachedConfig.rawSources == localSourcesRaw) {
+      return cachedConfig.config
+    }
     val localSources = parseLocalSources(localSourcesRaw)
     if (localSources.isEmpty()) {
       return null
     }
-    return StoredWallpaperRotationConfig(
+    val loaded = StoredWallpaperRotationConfig(
       localSources = localSources,
       requestedSourceCount = prefs.getInt(KEY_REQUESTED_SOURCE_COUNT, localSources.size),
       target = prefs.getInt(KEY_TARGET, 2),
@@ -81,9 +89,12 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
       activeHoursEnd = prefs.getInt(KEY_ACTIVE_HOURS_END, DEFAULT_ACTIVE_HOURS_END),
       orderType = prefs.getInt(KEY_ORDER_TYPE, ORDER_TYPE_SEQUENTIAL),
     )
+    cache.config = CachedConfig(localSourcesRaw, generation, loaded)
+    return loaded
   }
 
-  fun isRunning(): Boolean = prefs.getBoolean(KEY_IS_RUNNING, false)
+  fun isRunning(): Boolean =
+    runCatching { prefs.getBoolean(KEY_IS_RUNNING, false) }.getOrDefault(false)
 
   fun stopRotation(): Boolean {
     val editor = prefs.edit().apply {
@@ -92,20 +103,26 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
       putString(KEY_LAST_ERROR, null)
       putBoolean(KEY_SCHEDULES_PENDING, true)
     }
-    return commitWithRollback(editor, STOP_KEYS)
+    val committed = commitWithRollback(editor, STOP_KEYS)
+    if (committed) {
+      storeCacheFor(prefs).config = null
+    }
+    return committed
   }
 
-  fun areSchedulesPending(): Boolean = prefs.getBoolean(KEY_SCHEDULES_PENDING, false)
+  fun areSchedulesPending(): Boolean =
+    runCatching { prefs.getBoolean(KEY_SCHEDULES_PENDING, false) }.getOrDefault(false)
 
   fun clearSchedulesPending(): Boolean {
     val editor = prefs.edit().putBoolean(KEY_SCHEDULES_PENDING, false)
     return commitWithRollback(editor, PENDING_KEYS)
   }
 
-  fun getCurrentIndex(): Int = prefs.getInt(KEY_CURRENT_INDEX, 0)
+  fun getCurrentIndex(): Int =
+    runCatching { prefs.getInt(KEY_CURRENT_INDEX, 0) }.getOrDefault(0)
 
   /**
-   * Persists the cursor and (optionally) the next shuffle order in one edit.
+   * Persists the cursor and (optionally) the next shuffle order in one durable write.
    *
    * Writing them separately can leave a cursor paired with the wrong order if the process dies at
    * a shuffle-cycle boundary, which skips or repeats wallpapers after restart. A null [order]
@@ -113,66 +130,70 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
    */
   fun setCurrentIndexAndShuffleOrder(index: Int, order: List<Int>?) {
     val rawOrder = order?.let { JSONArray(it).toString() }
-    prefs.edit {
-      putInt(KEY_CURRENT_INDEX, index)
-      if (rawOrder != null) {
-        putString(KEY_SHUFFLE_ORDER, rawOrder)
-      }
+    val editor = prefs.edit().putInt(KEY_CURRENT_INDEX, index)
+    if (rawOrder != null) {
+      editor.putString(KEY_SHUFFLE_ORDER, rawOrder)
     }
+    commitDurable(editor)
     if (order != null && rawOrder != null) {
-      cachedShuffleOrder = CachedShuffleOrder(rawOrder, order)
+      storeCacheFor(prefs).shuffleOrder = CachedShuffleOrder(rawOrder, order)
     }
   }
 
-  /** Persists a successful apply's cursor, optional new shuffle order, cleared error, and optional next run in one edit. */
+  /** Persists a successful apply's cursor, optional new shuffle order, cleared error, and optional next run in one durable edit. */
   fun recordApplied(index: Int, order: List<Int>?, nextRunEpochMs: Long? = null) {
     val rawOrder = order?.let { JSONArray(it).toString() }
-    prefs.edit {
-      putInt(KEY_CURRENT_INDEX, index)
-      if (rawOrder != null) {
-        putString(KEY_SHUFFLE_ORDER, rawOrder)
-      }
-      putString(KEY_LAST_ERROR, null)
-      if (nextRunEpochMs != null) {
-        putLong(KEY_NEXT_RUN_EPOCH_MS, nextRunEpochMs)
-      }
+    val editor = prefs.edit()
+      .putInt(KEY_CURRENT_INDEX, index)
+      .putString(KEY_LAST_ERROR, null)
+    if (rawOrder != null) {
+      editor.putString(KEY_SHUFFLE_ORDER, rawOrder)
     }
+    if (nextRunEpochMs != null) {
+      editor.putLong(KEY_NEXT_RUN_EPOCH_MS, nextRunEpochMs)
+    }
+    commitDurable(editor)
     if (order != null && rawOrder != null) {
-      cachedShuffleOrder = CachedShuffleOrder(rawOrder, order)
+      storeCacheFor(prefs).shuffleOrder = CachedShuffleOrder(rawOrder, order)
     }
   }
 
-  /** Persists an apply failure's error and optional next scheduled run time in one edit. */
+  /** Persists an apply failure's error and optional next scheduled run time in one durable edit. */
   fun recordApplyFailure(error: String, nextRunEpochMs: Long? = null) {
-    prefs.edit {
-      putString(KEY_LAST_ERROR, error)
-      if (nextRunEpochMs != null) {
-        putLong(KEY_NEXT_RUN_EPOCH_MS, nextRunEpochMs)
-      }
+    val editor = prefs.edit().putString(KEY_LAST_ERROR, error)
+    if (nextRunEpochMs != null) {
+      editor.putLong(KEY_NEXT_RUN_EPOCH_MS, nextRunEpochMs)
     }
+    commitDurable(editor)
   }
 
   fun getShuffleOrder(): List<Int> {
-    val json = prefs.getString(KEY_SHUFFLE_ORDER, null) ?: return emptyList()
-    val cached = cachedShuffleOrder
+    val json = runCatching { prefs.getString(KEY_SHUFFLE_ORDER, null) }.getOrNull() ?: return emptyList()
+    val cache = storeCacheFor(prefs)
+    val cached = cache.shuffleOrder
     if (cached != null && cached.raw == json) {
       return cached.order
     }
     val parsed = jsonArrayToIntList(json)
-    cachedShuffleOrder = CachedShuffleOrder(json, parsed)
+    cache.shuffleOrder = CachedShuffleOrder(json, parsed)
     return parsed
   }
 
   fun setNextRunEpochMs(epochMs: Long) {
-    prefs.edit { putLong(KEY_NEXT_RUN_EPOCH_MS, epochMs) }
+    if (getNextRunEpochMs() == epochMs && prefs.contains(KEY_NEXT_RUN_EPOCH_MS)) {
+      return
+    }
+    commitDurable(prefs.edit().putLong(KEY_NEXT_RUN_EPOCH_MS, epochMs))
   }
 
-  fun getNextRunEpochMs(): Long = prefs.getLong(KEY_NEXT_RUN_EPOCH_MS, 0L)
+  fun getNextRunEpochMs(): Long =
+    runCatching { prefs.getLong(KEY_NEXT_RUN_EPOCH_MS, 0L) }.getOrDefault(0L)
 
-  fun getGeneration(): Long = prefs.getLong(KEY_GENERATION, 0L)
+  fun getGeneration(): Long =
+    runCatching { prefs.getLong(KEY_GENERATION, 0L) }.getOrDefault(0L)
 
   fun setLastError(error: String?) {
-    prefs.edit { putString(KEY_LAST_ERROR, error) }
+    commitDurable(prefs.edit().putString(KEY_LAST_ERROR, error))
   }
 
   fun getStatusData(): WallpaperRotationStatusData {
@@ -184,16 +205,18 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
         currentIndex = getCurrentIndex().toLong(),
         cachedCount = 0L,
         totalCount = 0L,
-        lastError = prefs.getString(KEY_LAST_ERROR, null),
+        lastError = runCatching { prefs.getString(KEY_LAST_ERROR, null) }.getOrNull(),
         effectiveIntervalMinutes = 0L,
       )
     }
-    val localSourcesRaw = prefs.getString(KEY_LOCAL_SOURCES, null)
-    val cached = cachedSources
+    val localSourcesRaw = runCatching { prefs.getString(KEY_LOCAL_SOURCES, null) }.getOrNull()
+    val cache = storeCacheFor(prefs)
+    val cached = cache.sources
     val cachedCount = when {
       localSourcesRaw == null -> 0
       cached != null && cached.raw == localSourcesRaw -> cached.list.size
-      cached == null && prefs.contains(KEY_CACHED_SOURCE_COUNT) -> prefs.getInt(KEY_CACHED_SOURCE_COUNT, 0)
+      prefs.contains(KEY_CACHED_SOURCE_COUNT) ->
+        runCatching { prefs.getInt(KEY_CACHED_SOURCE_COUNT, 0) }.getOrDefault(0)
       else -> parseLocalSources(localSourcesRaw).size
     }
     val hasConfig = cachedCount > 0
@@ -202,44 +225,96 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
       nextRunEpochMs = getNextRunEpochMs(),
       currentIndex = getCurrentIndex().toLong(),
       cachedCount = cachedCount.toLong(),
-      totalCount = if (hasConfig) prefs.getInt(KEY_REQUESTED_SOURCE_COUNT, cachedCount).toLong() else 0L,
-      lastError = prefs.getString(KEY_LAST_ERROR, null),
-      effectiveIntervalMinutes = if (hasConfig) prefs.getInt(KEY_INTERVAL_MINUTES, DEFAULT_INTERVAL_MINUTES).toLong() else 0L,
+      totalCount = if (hasConfig) {
+        runCatching { prefs.getInt(KEY_REQUESTED_SOURCE_COUNT, cachedCount) }.getOrDefault(cachedCount).toLong()
+      } else {
+        0L
+      },
+      lastError = runCatching { prefs.getString(KEY_LAST_ERROR, null) }.getOrNull(),
+      effectiveIntervalMinutes = if (hasConfig) {
+        runCatching { prefs.getInt(KEY_INTERVAL_MINUTES, DEFAULT_INTERVAL_MINUTES) }
+          .getOrDefault(DEFAULT_INTERVAL_MINUTES)
+          .toLong()
+      } else {
+        0L
+      },
     )
   }
 
   private fun parseLocalSources(raw: String): List<String> {
-    val cached = cachedSources
+    val cache = storeCacheFor(prefs)
+    val cached = cache.sources
     if (cached != null && cached.raw == raw) {
       return cached.list
     }
     val parsed = jsonArrayToStringList(raw)
-    cachedSources = CachedSources(raw, parsed)
+    cache.sources = CachedSources(raw, parsed)
     return parsed
   }
 
   private fun jsonArrayToStringList(raw: String): List<String> {
-    val jsonArray = JSONArray(raw)
-    val output = ArrayList<String>(jsonArray.length())
-    for (i in 0 until jsonArray.length()) {
-      val item = jsonArray.optString(i)
-      if (item.isNotBlank()) {
-        output.add(item)
+    return runCatching {
+      val jsonArray = JSONArray(raw)
+      val output = ArrayList<String>(jsonArray.length())
+      for (i in 0 until jsonArray.length()) {
+        val item = jsonArray.optString(i)
+        if (item.isNotBlank()) {
+          output.add(item)
+        }
       }
-    }
-    return output
+      output
+    }.getOrElse { emptyList() }
   }
 
   private fun jsonArrayToIntList(raw: String): List<Int> {
-    val jsonArray = JSONArray(raw)
-    val output = ArrayList<Int>(jsonArray.length())
-    for (i in 0 until jsonArray.length()) {
-      output.add(jsonArray.optInt(i))
-    }
-    return output
+    return runCatching {
+      val jsonArray = JSONArray(raw)
+      val output = ArrayList<Int>(jsonArray.length())
+      for (i in 0 until jsonArray.length()) {
+        output.add(jsonArray.optInt(i))
+      }
+      output
+    }.getOrElse { emptyList() }
   }
 
-  private fun restoreValue(editor: android.content.SharedPreferences.Editor, key: String, value: Any?) {
+  private fun commitDurable(editor: SharedPreferences.Editor) {
+    if (!editor.commit()) {
+      editor.apply()
+    }
+  }
+
+  private fun readKeyForRollback(key: String): Any? {
+    if (!prefs.contains(key)) return null
+    return runCatching {
+      when (key) {
+        KEY_IS_RUNNING,
+        KEY_ENABLE_INTERVAL_TRIGGER,
+        KEY_ENABLE_CHARGING_TRIGGER,
+        KEY_ENABLE_TIME_OF_DAY_TRIGGER,
+        KEY_SCHEDULES_PENDING,
+        -> prefs.getBoolean(key, false)
+        KEY_CACHED_SOURCE_COUNT,
+        KEY_REQUESTED_SOURCE_COUNT,
+        KEY_TARGET,
+        KEY_INTERVAL_MINUTES,
+        KEY_ACTIVE_HOURS_START,
+        KEY_ACTIVE_HOURS_END,
+        KEY_ORDER_TYPE,
+        KEY_CURRENT_INDEX,
+        -> prefs.getInt(key, 0)
+        KEY_NEXT_RUN_EPOCH_MS,
+        KEY_GENERATION,
+        -> prefs.getLong(key, 0L)
+        KEY_LOCAL_SOURCES,
+        KEY_SHUFFLE_ORDER,
+        KEY_LAST_ERROR,
+        -> prefs.getString(key, null)
+        else -> prefs.all[key]
+      }
+    }.getOrElse { prefs.all[key] }
+  }
+
+  private fun restoreValue(editor: SharedPreferences.Editor, key: String, value: Any?) {
     when (value) {
       null -> editor.remove(key)
       is Boolean -> editor.putBoolean(key, value)
@@ -255,8 +330,11 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
     editor: SharedPreferences.Editor,
     keys: List<String>,
   ): Boolean {
-    val snapshot = prefs.all
-    val previousValues = keys.associateWith { snapshot[it] }
+    val previousValues = HashMap<String, Any?>(keys.size * 2)
+    for (i in 0 until keys.size) {
+      val key = keys[i]
+      previousValues[key] = readKeyForRollback(key)
+    }
     if (editor.commit()) {
       return true
     }
@@ -276,12 +354,33 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
 
     private data class CachedSources(val raw: String, val list: List<String>)
     private data class CachedShuffleOrder(val raw: String, val order: List<Int>)
+    private data class CachedConfig(
+      val rawSources: String,
+      val generation: Long,
+      val config: StoredWallpaperRotationConfig,
+    )
+
+    private class StoreCache(val prefs: SharedPreferences) {
+      @Volatile
+      var sources: CachedSources? = null
+
+      @Volatile
+      var shuffleOrder: CachedShuffleOrder? = null
+
+      @Volatile
+      var config: CachedConfig? = null
+    }
 
     @Volatile
-    private var cachedSources: CachedSources? = null
+    private var lastStoreCache: StoreCache? = null
 
-    @Volatile
-    private var cachedShuffleOrder: CachedShuffleOrder? = null
+    private fun storeCacheFor(prefs: SharedPreferences): StoreCache {
+      val existing = lastStoreCache
+      if (existing != null && existing.prefs === prefs) {
+        return existing
+      }
+      return StoreCache(prefs).also { lastStoreCache = it }
+    }
     const val DEFAULT_ACTIVE_HOURS_START = 6
     const val DEFAULT_ACTIVE_HOURS_END = 23
     private const val PREFS_NAME = "async_wallpaper_rotation"

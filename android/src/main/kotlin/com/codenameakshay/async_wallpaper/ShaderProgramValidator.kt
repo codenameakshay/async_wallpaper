@@ -1,5 +1,7 @@
 package com.codenameakshay.async_wallpaper
 
+import java.security.MessageDigest
+
 /**
  * Bounded, deterministic validation for the small GLSL ES 1.00 contract used by the live
  * wallpaper renderer.
@@ -135,7 +137,7 @@ object ShaderProgramValidator {
     }
 
     val textureCount = request.textures.size
-    val cacheKey = ShaderBodyCacheKey(shader, textureCount)
+    val cacheKey = ShaderBodyCacheKey(sha256Hex(shader), shader.length, textureCount)
     synchronized(shaderBodyCacheLock) {
       shaderBodyCache[cacheKey]
     }?.let { return it }
@@ -154,12 +156,170 @@ object ShaderProgramValidator {
       return invalid(ErrorCode.SHADER_MAIN_MISSING, "Fragment shader must declare void main().")
     }
 
-    validateDirectives(uncommented)?.let { return Result.Invalid(it) }
-    validateForbiddenConstructs(uncommented)?.let { return Result.Invalid(it) }
-    validateLoops(uncommented)?.let { return Result.Invalid(it) }
-    validateUniforms(uncommented, suppliedTextureCount)?.let { return Result.Invalid(it) }
+    // Single zero-allocation scan detects forbidden constructs, unbounded loops, and presence of
+    // directives, for-loops, and uniforms so unused regex passes are skipped completely.
+    val scan = scanIdentifiersAndSyntax(uncommented)
+    if (scan.sawHash) {
+      validateDirectives(uncommented)?.let { return Result.Invalid(it) }
+    }
+    if (scan.forbiddenConstruct) {
+      return invalid(
+        ErrorCode.SHADER_FORBIDDEN_CONSTRUCT,
+        "Shader uses a construct unavailable to the OpenGL ES 2.0 renderer.",
+      )
+    }
+    if (scan.unboundedLoop) {
+      return invalid(
+        ErrorCode.SHADER_FORBIDDEN_CONSTRUCT,
+        "while and do-while loops are not allowed in wallpaper shaders.",
+      )
+    }
+    if (scan.sawFor) {
+      validateLoops(uncommented)?.let { return Result.Invalid(it) }
+    }
+    if (scan.sawUniform) {
+      validateUniforms(uncommented, suppliedTextureCount)?.let { return Result.Invalid(it) }
+    }
 
     return Result.Valid
+  }
+
+  private class SyntaxScanResult(
+    val sawHash: Boolean,
+    val sawFor: Boolean,
+    val sawUniform: Boolean,
+    val forbiddenConstruct: Boolean,
+    val unboundedLoop: Boolean,
+  )
+
+  private fun scanIdentifiersAndSyntax(source: String): SyntaxScanResult {
+    val length = source.length
+    var sawHash = false
+    var sawFor = false
+    var sawUniform = false
+    var forbidden = false
+    var unboundedLoop = false
+    var i = 0
+    while (i < length) {
+      val ch = source[i]
+      if (ch == '#') {
+        sawHash = true
+        i += 1
+        continue
+      }
+      if (!isWordChar(ch)) {
+        i += 1
+        continue
+      }
+      val start = i
+      i += 1
+      while (i < length && isWordChar(source[i])) {
+        i += 1
+      }
+      val tokenLen = i - start
+      when (ch) {
+        's' -> {
+          if (matchesToken(source, start, tokenLen, "shared") ||
+            matchesToken(source, start, tokenLen, "sampler3D") ||
+            matchesToken(source, start, tokenLen, "samplerCube") ||
+            matchesToken(source, start, tokenLen, "sampler2DArray") ||
+            matchesToken(source, start, tokenLen, "samplerExternalOES")
+          ) {
+            forbidden = true
+          }
+        }
+        'i' -> {
+          if (tokenLen >= 5 && source.regionMatches(start, "image", 0, 5)) {
+            forbidden = true
+          }
+        }
+        'a' -> {
+          if (tokenLen >= 6 && source.regionMatches(start, "atomic", 0, 6)) {
+            forbidden = true
+          }
+        }
+        'l' -> {
+          if (matchesToken(source, start, tokenLen, "layout")) forbidden = true
+        }
+        'b' -> {
+          if (matchesToken(source, start, tokenLen, "buffer")) forbidden = true
+        }
+        'c' -> {
+          if (matchesToken(source, start, tokenLen, "coherent")) forbidden = true
+        }
+        'r' -> {
+          if (matchesToken(source, start, tokenLen, "readonly")) forbidden = true
+        }
+        'w' -> {
+          if (matchesToken(source, start, tokenLen, "writeonly")) {
+            forbidden = true
+          } else if (matchesToken(source, start, tokenLen, "while")) {
+            unboundedLoop = true
+          }
+        }
+        'g' -> {
+          if (matchesToken(source, start, tokenLen, "gl_FragData") ||
+            matchesToken(source, start, tokenLen, "gl_FragDepth") ||
+            matchesToken(source, start, tokenLen, "gl_InstanceID") ||
+            matchesToken(source, start, tokenLen, "gl_VertexID")
+          ) {
+            forbidden = true
+          }
+        }
+        't' -> {
+          if (matchesToken(source, start, tokenLen, "texelFetch") ||
+            matchesToken(source, start, tokenLen, "textureLod") ||
+            matchesToken(source, start, tokenLen, "textureGrad") ||
+            matchesToken(source, start, tokenLen, "textureOffset")
+          ) {
+            forbidden = true
+          }
+        }
+        'd' -> {
+          if (matchesToken(source, start, tokenLen, "dFdx") ||
+            matchesToken(source, start, tokenLen, "dFdy")
+          ) {
+            forbidden = true
+          } else if (matchesToken(source, start, tokenLen, "do")) {
+            unboundedLoop = true
+          }
+        }
+        'f' -> {
+          if (matchesToken(source, start, tokenLen, "fwidth")) {
+            forbidden = true
+          } else if (matchesToken(source, start, tokenLen, "for")) {
+            sawFor = true
+          }
+        }
+        'u' -> {
+          if (matchesToken(source, start, tokenLen, "uniform")) {
+            sawUniform = true
+          }
+        }
+      }
+    }
+    return SyntaxScanResult(sawHash, sawFor, sawUniform, forbidden, unboundedLoop)
+  }
+
+  private fun isWordChar(ch: Char): Boolean {
+    return (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '_'
+  }
+
+  private fun matchesToken(source: String, start: Int, tokenLen: Int, expected: String): Boolean {
+    return tokenLen == expected.length && source.regionMatches(start, expected, 0, tokenLen)
+  }
+
+  private fun sha256Hex(source: String): String {
+    val md = threadLocalSha256.get()!!
+    md.reset()
+    val digest = md.digest(source.toByteArray(Charsets.UTF_8))
+    val chars = CharArray(digest.size * 2)
+    for (i in digest.indices) {
+      val v = digest[i].toInt() and 0xFF
+      chars[i * 2] = HEX_CHARS[v ushr 4]
+      chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+    }
+    return String(chars)
   }
 
   private fun exceedsUtf8ByteLimit(source: String, limit: Int): Boolean {
@@ -268,22 +428,6 @@ object ShaderProgramValidator {
           )
         }
       }
-    }
-    return null
-  }
-
-  private fun validateForbiddenConstructs(source: String): ValidationError? {
-    if (FORBIDDEN_CONSTRUCT.containsMatchIn(source)) {
-      return error(
-        ErrorCode.SHADER_FORBIDDEN_CONSTRUCT,
-        "Shader uses a construct unavailable to the OpenGL ES 2.0 renderer.",
-      )
-    }
-    if (UNBOUNDED_LOOP.containsMatchIn(source)) {
-      return error(
-        ErrorCode.SHADER_FORBIDDEN_CONSTRUCT,
-        "while and do-while loops are not allowed in wallpaper shaders.",
-      )
     }
     return null
   }
@@ -555,10 +699,6 @@ object ShaderProgramValidator {
 
   private val MAIN_ENTRY_POINT = Regex("""\bvoid\s+main\s*\(\s*\)""")
   private val DIRECTIVE = Regex("""(?m)^[\t ]*#\s*([A-Za-z_][A-Za-z0-9_]*)\b(.*)$""")
-  private val FORBIDDEN_CONSTRUCT = Regex(
-    """\b(?:samplerExternalOES|sampler2DArray|sampler3D|samplerCube|image[A-Za-z0-9_]*|atomic[A-Za-z0-9_]*|layout|buffer|shared|coherent|readonly|writeonly|gl_FragData|gl_FragDepth|gl_InstanceID|gl_VertexID|texelFetch|textureLod|textureGrad|textureOffset|dFdx|dFdy|fwidth)\b""",
-  )
-  private val UNBOUNDED_LOOP = Regex("""\b(?:while|do)\b""")
   private val FOR_LOOP_START = Regex("""\bfor\s*\(""")
   private val STATIC_FOR_LOOP = Regex(
     """int\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)\s*;\s*\1\s*(<=|<|>=|>)\s*(-?\d+)\s*;\s*((?:\1\s*(?:\+\+|--|\+=\s*\d+|-=\s*\d+))|(?:(?:\+\+|--)\s*\1))""",
@@ -597,9 +737,13 @@ object ShaderProgramValidator {
   )
 
   private data class ShaderBodyCacheKey(
-    val fragmentShader: String,
+    val shaderSha256: String,
+    val shaderLength: Int,
     val textureCount: Int,
   )
+
+  private val HEX_CHARS = "0123456789abcdef".toCharArray()
+  private val threadLocalSha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
 
   private const val SHADER_BODY_CACHE_MAX_ENTRIES = 64
   private val shaderBodyCacheLock = Any()

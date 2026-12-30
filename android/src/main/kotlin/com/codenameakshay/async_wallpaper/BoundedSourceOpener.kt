@@ -29,6 +29,7 @@ class BoundedSourceOpener(
   private val connectTimeoutMillis: Int = DEFAULT_CONNECT_TIMEOUT_MILLIS,
   private val readTimeoutMillis: Int = DEFAULT_READ_TIMEOUT_MILLIS,
   private val maxRedirects: Int = DEFAULT_MAX_REDIRECTS,
+  private val acceptHeader: String? = null,
 ) {
   private val appContext = context.applicationContext
 
@@ -126,6 +127,7 @@ class BoundedSourceOpener(
 
     var currentUri = initialUri
     var redirects = 0
+    var retries = 0
     while (true) {
       val connection = try {
         currentUri.toURL().openConnection() as? HttpsURLConnection
@@ -137,32 +139,65 @@ class BoundedSourceOpener(
       connection.readTimeout = readTimeoutMillis
       connection.requestMethod = HTTP_GET
       connection.doInput = true
+      connection.setRequestProperty(HttpTransferPolicy.HEADER_USER_AGENT, HttpTransferPolicy.DEFAULT_USER_AGENT)
+      connection.setRequestProperty(
+        HttpTransferPolicy.HEADER_ACCEPT_ENCODING,
+        HttpTransferPolicy.ACCEPT_ENCODING_IDENTITY,
+      )
+      if (!acceptHeader.isNullOrBlank()) {
+        connection.setRequestProperty(HttpTransferPolicy.HEADER_ACCEPT, acceptHeader)
+      }
       try {
         val status = connection.responseCode
-        if (status in HTTP_REDIRECT_START..HTTP_REDIRECT_END) {
+        if (HttpTransferPolicy.isRedirectStatus(status)) {
           if (redirects >= maxRedirects) {
+            drainAndCloseForKeepAlive(connection)
             throw BoundedSourceException(ERROR_HTTP_STATUS, "The source URL redirected too many times.")
           }
           val location = connection.getHeaderField(HTTP_LOCATION_HEADER)
-            ?: throw BoundedSourceException(ERROR_HTTP_STATUS, "The source URL redirected without a location.")
+          if (location == null) {
+            drainAndCloseForKeepAlive(connection)
+            throw BoundedSourceException(ERROR_HTTP_STATUS, "The source URL redirected without a location.")
+          }
           val redirectedUri = try {
-            parseHttpsUri(currentUri.resolve(location).toString())
+            parseHttpsUri(HttpTransferPolicy.resolveRedirectUri(currentUri, location).toString())
           } catch (error: IllegalArgumentException) {
+            drainAndCloseForKeepAlive(connection)
             throw BoundedSourceException(ERROR_INVALID_URL, "The source URL redirected to an invalid URL.", error)
+          } catch (error: BoundedSourceException) {
+            drainAndCloseForKeepAlive(connection)
+            throw error
           }
           drainAndCloseForKeepAlive(connection)
           currentUri = redirectedUri
           redirects += 1
           continue
         }
+        if (HttpTransferPolicy.isRetryableHttpStatus(status) && retries < HttpTransferPolicy.MAX_TRANSIENT_RETRIES) {
+          val retryAfter = connection.getHeaderField(HttpTransferPolicy.HEADER_RETRY_AFTER)
+          drainAndCloseForKeepAlive(connection)
+          val delayMs = HttpTransferPolicy.computeBackoffMillis(retries, retryAfter)
+          retries += 1
+          if (HttpTransferPolicy.sleepBackoff(delayMs)) {
+            continue
+          }
+          throw BoundedSourceException(ERROR_HTTP_STATUS, "The source server returned HTTP $status.")
+        }
         if (status !in HTTP_SUCCESS_START..HTTP_SUCCESS_END) {
+          drainAndCloseForKeepAlive(connection)
           throw BoundedSourceException(ERROR_HTTP_STATUS, "The source server returned HTTP $status.")
         }
         val contentLength = connection.contentLengthLong
         if (contentLength > maxBytes) {
+          connection.disconnect()
           throw tooLarge()
         }
         val contentType = connection.contentType
+        val cacheControl = connection.getHeaderField(HTTP_CACHE_CONTROL_HEADER)
+        val expiresHeader = connection.getHeaderField(HTTP_EXPIRES_HEADER)
+        val ageHeader = connection.getHeaderField(HTTP_AGE_HEADER)
+        val etag = connection.getHeaderField(HttpTransferPolicy.HEADER_ETAG)
+        val lastModified = connection.getHeaderField(HttpTransferPolicy.HEADER_LAST_MODIFIED)
         val rawStream: InputStream = bounded(
           DisconnectingInputStream(connection.inputStream, connection),
         )
@@ -170,10 +205,30 @@ class BoundedSourceOpener(
           input = rawStream,
           contentType = contentType,
           contentLength = contentLength,
+          statusCode = status,
+          redirectCount = redirects,
+          cacheControl = cacheControl,
+          expiresHeader = expiresHeader,
+          ageHeader = ageHeader,
+          etag = etag,
+          lastModified = lastModified,
         )
+      } catch (error: BoundedSourceException) {
+        throw error
       } catch (error: IOException) {
         connection.disconnect()
-        throw error
+        if (HttpTransferPolicy.isRetryableNetworkException(error) && retries < HttpTransferPolicy.MAX_TRANSIENT_RETRIES) {
+          val delayMs = HttpTransferPolicy.computeBackoffMillis(retries)
+          retries += 1
+          if (HttpTransferPolicy.sleepBackoff(delayMs)) {
+            continue
+          }
+        }
+        throw BoundedSourceException(
+          ERROR_SOURCE_UNAVAILABLE,
+          "Unable to open the HTTPS source.",
+          error,
+        )
       } catch (error: RuntimeException) {
         connection.disconnect()
         throw BoundedSourceException(ERROR_SOURCE_UNAVAILABLE, "Unable to open the HTTPS source.", error)
@@ -207,24 +262,46 @@ class BoundedSourceOpener(
   }
 
   private fun InputStream.readFullyBounded(limit: Long, contentLengthHint: Long = -1L): ByteArray {
-    val initialCapacity = if (contentLengthHint in 1L..limit && contentLengthHint <= Int.MAX_VALUE) {
-      contentLengthHint.toInt()
-    } else {
-      DEFAULT_INITIAL_BUFFER_SIZE
-    }
-    val output = DirectByteArrayOutputStream(initialCapacity)
-    val buffer = ByteArray(BUFFER_SIZE)
-    var total = 0L
-    while (true) {
-      val count = read(buffer)
-      if (count < 0) {
-        return output.toExactByteArray()
+    val buffer = IoBufferPool.acquire()
+    try {
+      if (contentLengthHint in 1L..limit && contentLengthHint <= Int.MAX_VALUE) {
+        val output = DirectByteArrayOutputStream(contentLengthHint.toInt())
+        var total = 0L
+        while (true) {
+          val count = read(buffer)
+          if (count < 0) {
+            return output.toExactByteArray()
+          }
+          total += count.toLong()
+          if (total > limit) {
+            throw tooLarge()
+          }
+          if (count > 0) {
+            output.write(buffer, 0, count)
+          }
+        }
       }
-      total += count.toLong()
-      if (total > limit) {
-        throw tooLarge()
+      val accumulator = SegmentedByteAccumulator()
+      try {
+        var total = 0L
+        while (true) {
+          val count = read(buffer)
+          if (count < 0) {
+            return accumulator.toByteArray()
+          }
+          total += count.toLong()
+          if (total > limit) {
+            throw tooLarge()
+          }
+          if (count > 0) {
+            accumulator.write(buffer, 0, count)
+          }
+        }
+      } finally {
+        accumulator.release()
       }
-      output.write(buffer, 0, count)
+    } finally {
+      IoBufferPool.release(buffer)
     }
   }
 
@@ -242,18 +319,24 @@ class BoundedSourceOpener(
     private const val CONTENT_SCHEME = "content"
     private const val HTTP_GET = "GET"
     private const val HTTP_LOCATION_HEADER = "Location"
+    private const val HTTP_CACHE_CONTROL_HEADER = "Cache-Control"
+    private const val HTTP_EXPIRES_HEADER = "Expires"
+    private const val HTTP_AGE_HEADER = "Age"
     private const val HTTP_SUCCESS_START = 200
     private const val HTTP_SUCCESS_END = 299
-    private const val HTTP_REDIRECT_START = 300
-    private const val HTTP_REDIRECT_END = 399
-    private const val BUFFER_SIZE = 128 * 1024
-    private const val DEFAULT_INITIAL_BUFFER_SIZE = 64 * 1024
   }
 
   internal class OpenedSource(
     val input: InputStream,
     val contentType: String? = null,
     val contentLength: Long = -1L,
+    val statusCode: Int = 200,
+    val redirectCount: Int = 0,
+    val cacheControl: String? = null,
+    val expiresHeader: String? = null,
+    val ageHeader: String? = null,
+    val etag: String? = null,
+    val lastModified: String? = null,
   ) : Closeable {
     val httpContentType: String?
       get() = contentType

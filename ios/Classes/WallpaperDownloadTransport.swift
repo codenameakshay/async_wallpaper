@@ -15,8 +15,11 @@ import Foundation
 enum WallpaperDownloadTransportError: Error, Equatable {
   case invalidUrl
   case insecureRedirect
+  case tooManyRedirects
   case missingHttpResponse
   case httpStatus(Int)
+  case invalidContentType
+  case invalidImage
   case tooLarge
   case emptyResponse
   case temporaryFileFailure
@@ -33,44 +36,361 @@ enum WallpaperDownloadTransportError: Error, Equatable {
   #endif
 
   enum WallpaperDownloadImage {
-    /// Validates a downloaded image and renames it with the file extension of its decoded type.
+    private static let photosNativeExtensions: [String: String] = [
+      "public.jpeg": "jpg",
+      "public.png": "png",
+      "public.heic": "heic",
+      "public.heif": "heif",
+      "com.compuserve.gif": "gif",
+      "public.tiff": "tif",
+    ]
+
+    /// Validates a downloaded image and prepares it with a Photos-compatible file extension.
     ///
     /// Photos validates a resource file by its extension, so it rejects the extension-less
     /// temporary download (PHPhotosErrorDomain 3302) even when a type identifier is supplied.
-    /// Returns nil, leaving the file at [url], when the image cannot be decoded or renamed.
+    /// Native Photos formats (JPEG, PNG, HEIC, HEIF, GIF, TIFF, and AVIF on iOS 16+) are
+    /// validated via ImageIO headers + container EOF markers without decoding pixels and renamed
+    /// with a single POSIX rename(2) syscall. Non-native decoded formats (e.g. WebP, ICO, BMP)
+    /// are transcoded to PNG so PHPhotoLibrary accepts them instead of failing silently.
+    /// Returns nil, leaving the file at [url], when the image cannot be validated or prepared.
     static func prepareForPhotos(at url: URL, maxPixelSize: Int = 64) -> URL? {
-      guard let type = typeIdentifier(at: url, maxPixelSize: maxPixelSize),
-        let pathExtension = filenameExtension(for: type)
-      else {
+      guard let type = typeIdentifier(at: url, maxPixelSize: maxPixelSize) else {
         return nil
       }
-      let namedUrl = url.deletingPathExtension().appendingPathExtension(pathExtension)
-      do {
-        try FileManager.default.moveItem(at: url, to: namedUrl)
-      } catch {
-        return nil
+
+      if let nativeExtension = nativePhotosExtension(for: type) {
+        let namedUrl = url.deletingPathExtension().appendingPathExtension(nativeExtension)
+        if url == namedUrl {
+          return url
+        }
+        guard moveFile(from: url, to: namedUrl) else {
+          return nil
+        }
+        return namedUrl
       }
-      return namedUrl
+
+      // Formats ImageIO decodes (e.g. WebP, ICO, BMP) that Photos rejects as .photo resources.
+      return transcodeToPngForPhotos(at: url)
     }
 
-    /// The image type ImageIO decodes from the bytes, or nil when it cannot create a thumbnail.
+    /// Validates container headers, positive dimensions, and EOF integrity without
+    /// decoding full pixel buffers. Uses a single-FD POSIX fast path for PNG and JPEG
+    /// and falls back to ImageIO header/status inspection for HEIC/HEIF/GIF/WebP/TIFF/etc.
     static func typeIdentifier(at url: URL, maxPixelSize: Int = 64) -> String? {
-      guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+      _ = maxPixelSize
+      switch fastValidatePngOrJpeg(at: url) {
+      case .matched(let type):
+        return type
+      case .definitelyInvalid:
+        return nil
+      case .fallbackToImageIO:
+        break
+      }
+
+      let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+      guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
         CGImageSourceGetCount(source) > 0,
-        let type = CGImageSourceGetType(source)
+        let cfType = CGImageSourceGetType(source),
+        CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
       else {
         return nil
       }
-      let thumbnailOptions =
-        [
-          kCGImageSourceCreateThumbnailFromImageAlways: true,
-          kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-          kCGImageSourceShouldCacheImmediately: true,
-        ] as CFDictionary
-      guard CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) != nil else {
+      let type = cfType as String
+      guard
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions)
+          as? [CFString: Any],
+        let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+        let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+        width > 0,
+        height > 0
+      else {
         return nil
       }
-      return type as String
+      return type
+    }
+
+    private enum FastHeaderResult {
+      case matched(String)
+      case definitelyInvalid
+      case fallbackToImageIO
+    }
+
+    private static func readExactBytes(
+      fd: Int32,
+      into buffer: UnsafeMutablePointer<UInt8>,
+      maxCount: Int
+    ) -> Int {
+      var total = 0
+      while total < maxCount {
+        #if canImport(Darwin)
+          let n = Darwin.read(fd, buffer.advanced(by: total), maxCount - total)
+        #elseif canImport(Glibc)
+          let n = Glibc.read(fd, buffer.advanced(by: total), maxCount - total)
+        #elseif canImport(Musl)
+          let n = Musl.read(fd, buffer.advanced(by: total), maxCount - total)
+        #else
+          let n = -1
+        #endif
+        if n < 0 {
+          if errno == EINTR { continue }
+          return -1
+        }
+        if n == 0 { break }
+        total += n
+      }
+      return total
+    }
+
+    private static func seekFile(fd: Int32, offset: off_t, whence: Int32) -> off_t {
+      #if canImport(Darwin)
+        return Darwin.lseek(fd, offset, whence)
+      #elseif canImport(Glibc)
+        return Glibc.lseek(fd, offset, whence)
+      #elseif canImport(Musl)
+        return Musl.lseek(fd, offset, whence)
+      #else
+        return -1
+      #endif
+    }
+
+    private static func fastValidatePngOrJpeg(at url: URL) -> FastHeaderResult {
+      let fd: Int32 = url.withUnsafeFileSystemRepresentation { path in
+        guard let path else { return -1 }
+        #if canImport(Darwin)
+          return Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        #elseif canImport(Glibc)
+          return Glibc.open(path, O_RDONLY | O_CLOEXEC)
+        #elseif canImport(Musl)
+          return Musl.open(path, O_RDONLY | O_CLOEXEC)
+        #else
+          return -1
+        #endif
+      }
+      guard fd >= 0 else { return .definitelyInvalid }
+      defer { _ = closeFileDescriptor(fd) }
+
+      let fileSize = seekFile(fd: fd, offset: 0, whence: SEEK_END)
+      guard fileSize >= 12 else { return .fallbackToImageIO }
+      guard seekFile(fd: fd, offset: 0, whence: SEEK_SET) == 0 else { return .fallbackToImageIO }
+
+      var headBuf = (
+        UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+        UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+        UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+        UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0)
+      )
+      let headCount: Int = withUnsafeMutableBytes(of: &headBuf) { raw in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+        return readExactBytes(fd: fd, into: base, maxCount: min(Int(fileSize), 32))
+      }
+      guard headCount >= 12 else { return .fallbackToImageIO }
+
+      // Fast path 1: PNG (signature + IHDR + IEND trailer)
+      let isPng = withUnsafeBytes(of: &headBuf) { raw -> Bool in
+        let b = raw.bindMemory(to: UInt8.self)
+        return b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47
+          && b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A
+      }
+      if isPng {
+        guard fileSize >= 33, headCount >= 29 else { return .definitelyInvalid }
+        let ihdrValid = withUnsafeBytes(of: &headBuf) { raw -> Bool in
+          let b = raw.bindMemory(to: UInt8.self)
+          guard b[8] == 0x00 && b[9] == 0x00 && b[10] == 0x00 && b[11] == 0x0D,
+            b[12] == 0x49 && b[13] == 0x48 && b[14] == 0x44 && b[15] == 0x52
+          else {
+            return false
+          }
+          let width =
+            (UInt32(b[16]) << 24) | (UInt32(b[17]) << 16) | (UInt32(b[18]) << 8) | UInt32(b[19])
+          let height =
+            (UInt32(b[20]) << 24) | (UInt32(b[21]) << 16) | (UInt32(b[22]) << 8) | UInt32(b[23])
+          let bitDepth = b[24]
+          let colorType = b[25]
+          let compression = b[26]
+          let filter = b[27]
+          let interlace = b[28]
+          let validDepth =
+            bitDepth == 1 || bitDepth == 2 || bitDepth == 4 || bitDepth == 8 || bitDepth == 16
+          let validColor =
+            colorType == 0 || colorType == 2 || colorType == 3 || colorType == 4 || colorType == 6
+          return width > 0 && height > 0 && validDepth && validColor
+            && compression == 0 && filter == 0 && interlace <= 1
+        }
+        guard ihdrValid else { return .definitelyInvalid }
+        return hasTailMarker(fd: fd, fileSize: fileSize, isPng: true)
+          ? .matched("public.png") : .definitelyInvalid
+      }
+
+      // Fast path 2: JPEG (SOI + EOI trailer + SOF dimensions)
+      let isJpeg = withUnsafeBytes(of: &headBuf) { raw -> Bool in
+        let b = raw.bindMemory(to: UInt8.self)
+        return b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF
+      }
+      if isJpeg {
+        guard fileSize >= 16 else { return .definitelyInvalid }
+        guard hasTailMarker(fd: fd, fileSize: fileSize, isPng: false) else {
+          return .definitelyInvalid
+        }
+        return validateJpegSofDimensions(fd: fd, fileSize: fileSize)
+      }
+
+      return .fallbackToImageIO
+    }
+
+    private static func hasTailMarker(fd: Int32, fileSize: off_t, isPng: Bool) -> Bool {
+      let tailLen = Int(min(Int64(fileSize), 64))
+      let startOffset = off_t(Int64(fileSize) - Int64(tailLen))
+      guard seekFile(fd: fd, offset: startOffset, whence: SEEK_SET) == startOffset else {
+        return false
+      }
+      var tailBuf = (
+        UInt64(0), UInt64(0), UInt64(0), UInt64(0),
+        UInt64(0), UInt64(0), UInt64(0), UInt64(0)
+      )
+      return withUnsafeMutableBytes(of: &tailBuf) { raw -> Bool in
+        guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+        let n = readExactBytes(fd: fd, into: base, maxCount: tailLen)
+        guard n >= 4 else { return false }
+        if !isPng {
+          var idx = n - 1
+          while idx > 0 {
+            if base[idx - 1] == 0xFF && base[idx] == 0xD9 {
+              return true
+            }
+            idx -= 1
+          }
+          return false
+        }
+        guard n >= 8 else { return false }
+        var idx = n - 8
+        while idx >= 0 {
+          if base[idx] == 0x49 && base[idx + 1] == 0x45
+            && base[idx + 2] == 0x4E && base[idx + 3] == 0x44
+          {
+            return true
+          }
+          idx -= 1
+        }
+        return false
+      }
+    }
+
+    private static func validateJpegSofDimensions(fd: Int32, fileSize: off_t) -> FastHeaderResult {
+      var pos: Int64 = 2
+      let limit = Int64(fileSize)
+      var headerBytes = (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
+      for _ in 0..<64 {
+        if pos + 2 > limit { return .fallbackToImageIO }
+        guard seekFile(fd: fd, offset: off_t(pos), whence: SEEK_SET) == off_t(pos) else {
+          return .fallbackToImageIO
+        }
+        let readN: Int = withUnsafeMutableBytes(of: &headerBytes) { raw in
+          guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+          return readExactBytes(fd: fd, into: base, maxCount: Int(min(4, limit - pos)))
+        }
+        guard readN >= 2 else { return .fallbackToImageIO }
+
+        let (m0, m1, m2, m3) = headerBytes
+        guard m0 == 0xFF else { return .fallbackToImageIO }
+        // Skip padding 0xFF bytes.
+        if m1 == 0xFF {
+          pos += 1
+          continue
+        }
+        if m1 == 0x00 || m1 == 0xD9 || m1 == 0xDA {
+          return .fallbackToImageIO
+        }
+        // Standalone markers without length field (RST0-RST7, SOI, TEM).
+        if (m1 >= 0xD0 && m1 <= 0xD8) || m1 == 0x01 {
+          pos += 2
+          continue
+        }
+        guard readN >= 4 else { return .fallbackToImageIO }
+        let segLen = (Int(m2) << 8) | Int(m3)
+        guard segLen >= 2, pos + 2 + Int64(segLen) <= limit else {
+          return .definitelyInvalid
+        }
+        // SOF markers: C0..C3, C5..C7, C9..CB, CD..CF
+        let isSof =
+          (m1 >= 0xC0 && m1 <= 0xC3)
+          || (m1 >= 0xC5 && m1 <= 0xC7)
+          || (m1 >= 0xC9 && m1 <= 0xCB)
+          || (m1 >= 0xCD && m1 <= 0xCF)
+        if isSof {
+          guard segLen >= 7 else { return .definitelyInvalid }
+          guard seekFile(fd: fd, offset: off_t(pos + 4), whence: SEEK_SET) == off_t(pos + 4) else {
+            return .fallbackToImageIO
+          }
+          var sof = (UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0))
+          let sofRead: Int = withUnsafeMutableBytes(of: &sof) { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+            return readExactBytes(fd: fd, into: base, maxCount: 6)
+          }
+          guard sofRead == 6 else { return .definitelyInvalid }
+          let precision = sof.0
+          let height = (Int(sof.1) << 8) | Int(sof.2)
+          let width = (Int(sof.3) << 8) | Int(sof.4)
+          let components = sof.5
+          if (precision == 8 || precision == 12 || precision == 16)
+            && width > 0 && height > 0
+            && (components == 1 || components == 3 || components == 4)
+          {
+            return .matched("public.jpeg")
+          }
+          return .fallbackToImageIO
+        }
+        pos += 2 + Int64(segLen)
+      }
+      return .fallbackToImageIO
+    }
+
+    private static func nativePhotosExtension(for type: String) -> String? {
+      if let ext = photosNativeExtensions[type] {
+        return ext
+      }
+      if type == "public.avif" {
+        if #available(iOS 16.0, macOS 13.0, *) {
+          return "avif"
+        }
+        return nil
+      }
+      // Explicitly transcode WebP, ICO, and BMP rather than letting Photos reject them.
+      if type == "org.webmproject.webp"
+        || type == "com.microsoft.ico"
+        || type == "com.microsoft.bmp"
+      {
+        return nil
+      }
+      return filenameExtension(for: type)
+    }
+
+    private static func transcodeToPngForPhotos(at url: URL) -> URL? {
+      let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+      guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+        let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+      else {
+        return nil
+      }
+      let destUrl = FileManager.default.temporaryDirectory
+        .appendingPathComponent("async-wallpaper-\(UUID().uuidString).png")
+      guard
+        let destination = CGImageDestinationCreateWithURL(
+          destUrl as CFURL,
+          "public.png" as CFString,
+          1,
+          nil
+        )
+      else {
+        return nil
+      }
+      CGImageDestinationAddImage(destination, cgImage, nil)
+      guard CGImageDestinationFinalize(destination) else {
+        unlinkFile(at: destUrl)
+        return nil
+      }
+      unlinkFile(at: url)
+      return destUrl
     }
 
     private static func filenameExtension(for type: String) -> String? {
@@ -124,16 +444,251 @@ enum WallpaperDownloadFileWriter {
   }
 }
 
+// Pure-Swift RFC 3492 Punycode encoder for IDN host labels so iOS 13–16 and Linux
+// handle internationalized domain names consistently with iOS 17+ and Android IDN.toASCII.
+private func punycodeEncodeLabel(_ label: String) -> String? {
+  let scalars = Array(label.lowercased().unicodeScalars)
+  if scalars.isEmpty { return nil }
+  if scalars.allSatisfy({ $0.value < 0x80 }) {
+    return String(String.UnicodeScalarView(scalars))
+  }
+
+  let base = 36
+  let tMin = 1
+  let tMax = 26
+  let skew = 38
+  let damp = 700
+  let initialBias = 72
+  let initialN = 128
+
+  func encodeDigit(_ d: Int) -> UInt8 {
+    return UInt8(d + (d < 26 ? 97 : 22))
+  }
+
+  func adapt(delta: Int, numPoints: Int, firstTime: Bool) -> Int {
+    var d = firstTime ? delta / damp : delta / 2
+    d += d / numPoints
+    var k = 0
+    while d > ((base - tMin) * tMax) / 2 {
+      d /= base - tMin
+      k += base
+    }
+    return k + ((base - tMin + 1) * d) / (d + skew)
+  }
+
+  var output: [UInt8] = [UInt8(ascii: "x"), UInt8(ascii: "n"), UInt8(ascii: "-"), UInt8(ascii: "-")]
+  var basicCount = 0
+  for scalar in scalars where scalar.value < 0x80 {
+    output.append(UInt8(scalar.value))
+    basicCount += 1
+  }
+  var handled = basicCount
+  if basicCount > 0 {
+    output.append(UInt8(ascii: "-"))
+  }
+
+  var n = initialN
+  var delta = 0
+  var bias = initialBias
+  let total = scalars.count
+
+  while handled < total {
+    var m = Int.max
+    for scalar in scalars {
+      let code = Int(scalar.value)
+      if code >= n && code < m {
+        m = code
+      }
+    }
+    let diff = m - n
+    if diff > (Int.max - delta) / (handled + 1) {
+      return nil
+    }
+    delta += diff * (handled + 1)
+    n = m
+
+    for scalar in scalars {
+      let code = Int(scalar.value)
+      if code < n {
+        delta += 1
+        if delta == Int.max { return nil }
+      } else if code == n {
+        var q = delta
+        var k = base
+        while true {
+          let t: Int
+          if k <= bias {
+            t = tMin
+          } else if k >= bias + tMax {
+            t = tMax
+          } else {
+            t = k - bias
+          }
+          if q < t { break }
+          let qMinusT = q - t
+          let baseMinusT = base - t
+          output.append(encodeDigit(t + (qMinusT % baseMinusT)))
+          q = qMinusT / baseMinusT
+          k += base
+        }
+        output.append(encodeDigit(q))
+        bias = adapt(delta: delta, numPoints: handled + 1, firstTime: handled == basicCount)
+        delta = 0
+        handled += 1
+      }
+    }
+    delta += 1
+    n += 1
+  }
+
+  return String(bytes: output, encoding: .ascii)
+}
+
+private func percentEncodeNonAsciiAndBrackets(_ input: String) -> String {
+  let utf8 = Array(input.utf8)
+  var needsEncoding = false
+  for b in utf8 {
+    if b >= 0x80 || b == 0x5B || b == 0x5D {
+      needsEncoding = true
+      break
+    }
+  }
+  if !needsEncoding {
+    return input
+  }
+  let hex: [UInt8] = Array("0123456789ABCDEF".utf8)
+  var out: [UInt8] = []
+  out.reserveCapacity(utf8.count + 16)
+  for b in utf8 {
+    if b >= 0x80 || b == 0x5B || b == 0x5D {
+      out.append(0x25)  // '%'
+      out.append(hex[Int(b >> 4)])
+      out.append(hex[Int(b & 0x0F)])
+    } else {
+      out.append(b)
+    }
+  }
+  return String(bytes: out, encoding: .ascii) ?? input
+}
+
+private func hasEmptyPortOrUserInfoInAuthority(_ rawUrl: String) -> Bool {
+  guard let schemeRange = rawUrl.range(of: "://") else { return true }
+  let afterScheme = rawUrl[schemeRange.upperBound...]
+  let authorityEnd =
+    afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+  let authority = afterScheme[..<authorityEnd]
+  if authority.isEmpty || authority.contains("@") {
+    return true
+  }
+  if authority.hasPrefix("[") {
+    guard let closeBracket = authority.firstIndex(of: "]") else { return true }
+    let afterBracket = authority[authority.index(after: closeBracket)...]
+    if afterBracket.isEmpty { return false }
+    guard afterBracket.hasPrefix(":") else { return true }
+    let portPart = afterBracket.dropFirst()
+    return portPart.isEmpty || portPart.count > 5 || !portPart.allSatisfy({ $0 >= "0" && $0 <= "9" })
+  }
+  if let colon = authority.firstIndex(of: ":") {
+    let portPart = authority[authority.index(after: colon)...]
+    return portPart.isEmpty || portPart.count > 5 || !portPart.allSatisfy({ $0 >= "0" && $0 <= "9" })
+  }
+  return false
+}
+
 private func isSecureHttpsUrl(_ url: URL?) -> Bool {
   guard let url,
     let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
   else {
     return false
   }
-  return components.scheme?.lowercased() == "https"
-    && components.host?.isEmpty == false
-    && components.user == nil
-    && components.password == nil
+  guard components.scheme?.lowercased() == "https",
+    components.host?.isEmpty == false,
+    components.user == nil,
+    components.password == nil
+  else {
+    return false
+  }
+  if let port = components.port, !(1...65535).contains(port) {
+    return false
+  }
+  if hasEmptyPortOrUserInfoInAuthority(url.absoluteString) {
+    return false
+  }
+  return true
+}
+
+private func isAcceptableHttpContentType(_ headerValue: String?) -> Bool {
+  guard let raw = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+    return true
+  }
+  let mediaType: String
+  if let semi = raw.firstIndex(of: ";") {
+    mediaType = raw[..<semi].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  } else {
+    mediaType = raw.lowercased()
+  }
+  if mediaType.isEmpty {
+    return true
+  }
+  if mediaType == "image/svg+xml" {
+    return false
+  }
+  if mediaType.hasPrefix("image/") {
+    return true
+  }
+  return mediaType == "application/octet-stream" || mediaType == "binary/octet-stream"
+}
+
+private func hasRecognizedImageMagicBytes(_ bytes: UnsafePointer<UInt8>, count: Int) -> Bool {
+  guard count >= 12 else { return true }
+  // JPEG: FF D8 FF
+  if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+    return true
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+    && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A
+  {
+    return true
+  }
+  // GIF: GIF87a / GIF89a
+  if bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38
+    && (bytes[4] == 0x37 || bytes[4] == 0x39) && bytes[5] == 0x61
+  {
+    return true
+  }
+  // WebP: RIFF....WEBP
+  if bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+    && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50
+  {
+    return true
+  }
+  // HEIC / HEIF / AVIF (ISO BMFF): ....ftyp
+  if bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
+    return true
+  }
+  // BMP: BM
+  if bytes[0] == 0x42 && bytes[1] == 0x4D {
+    return true
+  }
+  // TIFF: II*\0 or MM\0*
+  if (bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00)
+    || (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A)
+  {
+    return true
+  }
+  // ICO: 00 00 01 00
+  if bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0x01 && bytes[3] == 0x00 {
+    return true
+  }
+  // JPEG 2000: 00 00 00 0C 6A 50 20 20 or FF 4F FF 51
+  if (bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0x00 && bytes[3] == 0x0C
+    && bytes[4] == 0x6A && bytes[5] == 0x50 && bytes[6] == 0x20 && bytes[7] == 0x20)
+    || (bytes[0] == 0xFF && bytes[1] == 0x4F && bytes[2] == 0xFF && bytes[3] == 0x51)
+  {
+    return true
+  }
+  return false
 }
 
 private func openTemporaryDownloadFile() throws -> (URL, Int32) {
@@ -155,6 +710,33 @@ private func openTemporaryDownloadFile() throws -> (URL, Int32) {
     throw WallpaperDownloadTransportError.temporaryFileFailure
   }
   return (url, fd)
+}
+
+private func moveFile(from source: URL, to destination: URL) -> Bool {
+  let renamed: Int32 = source.withUnsafeFileSystemRepresentation { srcPath in
+    guard let srcPath else { return -1 }
+    return destination.withUnsafeFileSystemRepresentation { dstPath in
+      guard let dstPath else { return -1 }
+      #if canImport(Darwin)
+        return Darwin.rename(srcPath, dstPath)
+      #elseif canImport(Glibc)
+        return Glibc.rename(srcPath, dstPath)
+      #elseif canImport(Musl)
+        return Musl.rename(srcPath, dstPath)
+      #else
+        return -1
+      #endif
+    }
+  }
+  if renamed == 0 {
+    return true
+  }
+  do {
+    try FileManager.default.moveItem(at: source, to: destination)
+    return true
+  } catch {
+    return false
+  }
 }
 
 private func posixWriteAll(fd: Int32, pointer: UnsafePointer<UInt8>, count: Int) throws {
@@ -191,7 +773,7 @@ private func closeFileDescriptor(_ fd: Int32) -> Bool {
   #endif
 }
 
-private func unlinkFile(at url: URL) {
+func unlinkFile(at url: URL) {
   _ = url.withUnsafeFileSystemRepresentation { path in
     guard let path else { return Int32(-1) }
     #if canImport(Darwin)
@@ -209,11 +791,127 @@ private func unlinkFile(at url: URL) {
 /// Streams HTTPS responses to bounded temporary files over a shared reusable URLSession.
 final class WallpaperDownloadTransport: @unchecked Sendable {
   static let maximumDownloadBytes = 64 * 1024 * 1024
+  static let maximumRedirects = 5
   private static let requestTimeoutSeconds: TimeInterval = 20
   private static let resourceTimeoutSeconds: TimeInterval = 120
+  private static let acceptHeaderValue = "image/heic, image/jpeg, image/png, image/gif, image/*;q=0.8"
 
   static func isAllowedRedirect(to url: URL?) -> Bool {
     isSecureHttpsUrl(url)
+  }
+
+  /// Normalizes a raw HTTPS URL string for Foundation across iOS 13–27 and Linux:
+  /// strips any `#fragment`, Punycode-encodes IDN host labels, percent-encodes non-ASCII
+  /// bytes and brackets in path/query, and enforces strict HTTPS authority/port validation.
+  static func normalizeHttpsUrl(from raw: String) -> URL? {
+    guard !raw.isEmpty else { return nil }
+    // Reject ASCII controls, spaces, and DEL anywhere in the raw URL.
+    for byte in raw.utf8 where byte <= 0x20 || byte == 0x7F {
+      return nil
+    }
+    // Strip fragment: HTTP clients never send fragments and iOS 13–16 URL(string:)
+    // rejects unescaped Unicode/emoji or brackets in fragments.
+    let withoutFragment: Substring
+    if let hashIdx = raw.firstIndex(of: "#") {
+      withoutFragment = raw[..<hashIdx]
+    } else {
+      withoutFragment = raw[...]
+    }
+    guard withoutFragment.count > 8 else { return nil }
+    let schemePrefix = withoutFragment.prefix(8)
+    guard schemePrefix.lowercased() == "https://" else { return nil }
+
+    let rest = withoutFragment.dropFirst(8)
+    let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" }) ?? rest.endIndex
+    let authority = rest[..<authorityEnd]
+    let suffix = rest[authorityEnd...]
+    guard !authority.isEmpty, !authority.contains("@") else { return nil }
+
+    let normalizedAuthority: String
+    if authority.hasPrefix("[") {
+      guard let closeBracket = authority.firstIndex(of: "]") else { return nil }
+      let hostPart = authority[...closeBracket]
+      let portPart = authority[authority.index(after: closeBracket)...]
+      if !portPart.isEmpty {
+        guard portPart.hasPrefix(":") else { return nil }
+        let digits = portPart.dropFirst()
+        guard !digits.isEmpty, digits.count <= 5,
+          digits.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+          let portNum = Int(digits), (1...65535).contains(portNum)
+        else {
+          return nil
+        }
+      }
+      normalizedAuthority = String(hostPart) + String(portPart)
+    } else {
+      let hostSub: Substring
+      let portSuffix: String
+      if let colon = authority.firstIndex(of: ":") {
+        hostSub = authority[..<colon]
+        let digits = authority[authority.index(after: colon)...]
+        guard !digits.isEmpty, digits.count <= 5,
+          digits.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+          let portNum = Int(digits), (1...65535).contains(portNum)
+        else {
+          return nil
+        }
+        portSuffix = ":\(portNum)"
+      } else {
+        hostSub = authority
+        portSuffix = ""
+      }
+      guard !hostSub.isEmpty else { return nil }
+      let asciiHost: String
+      if hostSub.utf8.allSatisfy({ $0 < 0x80 }) {
+        asciiHost = String(hostSub)
+      } else {
+        let hasTrailingDot = hostSub.hasSuffix(".")
+        let trimmed = hasTrailingDot ? hostSub.dropLast() : hostSub
+        let rawLabels = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        var encodedLabels: [String] = []
+        encodedLabels.reserveCapacity(rawLabels.count)
+        for label in rawLabels {
+          guard !label.isEmpty, let encoded = punycodeEncodeLabel(String(label)) else {
+            return nil
+          }
+          encodedLabels.append(encoded)
+        }
+        asciiHost = encodedLabels.joined(separator: ".") + (hasTrailingDot ? "." : "")
+      }
+      normalizedAuthority = asciiHost + portSuffix
+    }
+
+    let normalizedSuffix = percentEncodeNonAsciiAndBrackets(String(suffix))
+    let normalizedString = "https://\(normalizedAuthority)\(normalizedSuffix)"
+    guard let url = URL(string: normalizedString), isSecureHttpsUrl(url) else {
+      return nil
+    }
+    return url
+  }
+
+  /// Removes orphaned `async-wallpaper-*` temporary files older than [maxAgeSeconds].
+  static func sweepOrphanedTemporaryFiles(maxAgeSeconds: TimeInterval = 3600) {
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory
+    guard
+      let entries = try? fm.contentsOfDirectory(
+        at: tempDir,
+        includingPropertiesForKeys: [.contentModificationDateKey],
+        options: [.skipsSubdirectoryDescendants]
+      )
+    else {
+      return
+    }
+    let cutoff = Date().addingTimeInterval(-maxAgeSeconds)
+    for fileUrl in entries {
+      guard fileUrl.lastPathComponent.hasPrefix("async-wallpaper-") else { continue }
+      if let values = try? fileUrl.resourceValues(forKeys: [.contentModificationDateKey]),
+        let modified = values.contentModificationDate,
+        modified < cutoff
+      {
+        unlinkFile(at: fileUrl)
+      }
+    }
   }
 
   private let maximumBytes: Int
@@ -258,18 +956,34 @@ final class WallpaperDownloadTransport: @unchecked Sendable {
     }
   }
 
+  func cancelAllAndInvalidate() {
+    let session = self.session
+    serialQueue.async {
+      session.invalidateAndCancel()
+    }
+  }
+
   func download(from url: URL, completion: @escaping (Result<URL, Error>) -> Void) {
     guard isSecureHttpsUrl(url) else {
       completion(.failure(WallpaperDownloadTransportError.invalidUrl))
       return
     }
 
+    var request = URLRequest(url: url)
+    request.setValue(Self.acceptHeaderValue, forHTTPHeaderField: "Accept")
+
     let session = self.session
     let delegate = self.delegate
     let maximumBytes = self.maximumBytes
     serialQueue.async {
-      let task = session.dataTask(with: url)
-      delegate.register(task: task, maximumBytes: maximumBytes, completion: completion)
+      let task = session.dataTask(with: request)
+      delegate.register(
+        task: task,
+        request: request,
+        maximumBytes: maximumBytes,
+        retryCount: 0,
+        completion: completion
+      )
       task.resume()
     }
   }
@@ -281,25 +995,41 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
 {
   private static let writeBufferCapacity = 128 * 1024
   private static let maxPooledBuffers = 2
+  private static let maxTransientRetries = 1
+  private static let magicHeaderLength = 12
 
   private final class TaskState {
     let task: URLSessionDataTask
+    let request: URLRequest
     let maximumBytes: Int
+    let retryCount: Int
     let completion: (Result<URL, Error>) -> Void
     var temporaryFile: URL?
     var fileDescriptor: Int32 = -1
     var writeBuffer: UnsafeMutablePointer<UInt8>?
     var bufferedCount = 0
     var receivedBytes = 0
+    var redirectCount = 0
     var receivedHttpResponse = false
+    var headerPrefix = (
+      UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+      UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+      UInt8(0), UInt8(0), UInt8(0), UInt8(0)
+    )
+    var headerPrefixCount = 0
+    var headerValidated = false
 
     init(
       task: URLSessionDataTask,
+      request: URLRequest,
       maximumBytes: Int,
+      retryCount: Int,
       completion: @escaping (Result<URL, Error>) -> Void
     ) {
       self.task = task
+      self.request = request
       self.maximumBytes = maximumBytes
+      self.retryCount = retryCount
       self.completion = completion
     }
 
@@ -386,12 +1116,16 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
 
   func register(
     task: URLSessionDataTask,
+    request: URLRequest,
     maximumBytes: Int,
+    retryCount: Int,
     completion: @escaping (Result<URL, Error>) -> Void
   ) {
     tasks[task.taskIdentifier] = TaskState(
       task: task,
+      request: request,
       maximumBytes: maximumBytes,
+      retryCount: retryCount,
       completion: completion
     )
   }
@@ -442,6 +1176,15 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
       completionHandler(.cancel)
       return
     }
+    let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type")
+    guard isAcceptableHttpContentType(contentType) else {
+      finish(
+        taskIdentifier: dataTask.taskIdentifier,
+        result: .failure(WallpaperDownloadTransportError.invalidContentType)
+      )
+      completionHandler(.cancel)
+      return
+    }
     if httpResponse.expectedContentLength > Int64(state.maximumBytes) {
       finish(
         taskIdentifier: dataTask.taskIdentifier,
@@ -461,7 +1204,16 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
     newRequest request: URLRequest,
     completionHandler: @escaping (URLRequest?) -> Void
   ) {
-    guard tasks[task.taskIdentifier] != nil else {
+    guard let state = tasks[task.taskIdentifier] else {
+      completionHandler(nil)
+      return
+    }
+    state.redirectCount += 1
+    guard state.redirectCount <= WallpaperDownloadTransport.maximumRedirects else {
+      finish(
+        taskIdentifier: task.taskIdentifier,
+        result: .failure(WallpaperDownloadTransportError.tooManyRedirects)
+      )
       completionHandler(nil)
       return
     }
@@ -495,6 +1247,51 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
       )
       return
     }
+    if !state.headerValidated {
+      if state.headerPrefixCount == 0 && data.count >= Self.magicHeaderLength {
+        let valid: Bool = data.withUnsafeBytes { raw in
+          guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+          return hasRecognizedImageMagicBytes(base, count: raw.count)
+        }
+        guard valid else {
+          finish(
+            taskIdentifier: dataTask.taskIdentifier,
+            result: .failure(WallpaperDownloadTransportError.invalidImage),
+            cancelTask: true
+          )
+          return
+        }
+        state.headerValidated = true
+      } else {
+        let needed = Self.magicHeaderLength - state.headerPrefixCount
+        let take = min(needed, data.count)
+        if take > 0 {
+          data.withUnsafeBytes { raw in
+            guard let src = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            withUnsafeMutableBytes(of: &state.headerPrefix) { dstRaw in
+              guard let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+              memcpy(dst.advanced(by: state.headerPrefixCount), src, take)
+            }
+          }
+          state.headerPrefixCount += take
+        }
+        if state.headerPrefixCount >= Self.magicHeaderLength {
+          let valid: Bool = withUnsafeBytes(of: &state.headerPrefix) { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return hasRecognizedImageMagicBytes(base, count: Self.magicHeaderLength)
+          }
+          guard valid else {
+            finish(
+              taskIdentifier: dataTask.taskIdentifier,
+              result: .failure(WallpaperDownloadTransportError.invalidImage),
+              cancelTask: true
+            )
+            return
+          }
+          state.headerValidated = true
+        }
+      }
+    }
     do {
       if state.fileDescriptor < 0 {
         let (url, fd) = try openTemporaryDownloadFile()
@@ -511,7 +1308,21 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
     guard let state = tasks[task.taskIdentifier] else { return }
-    if error != nil {
+    if let error {
+      if shouldRetryTransientError(error, state: state) {
+        _ = tasks.removeValue(forKey: task.taskIdentifier)
+        cleanupFailureResources(state)
+        let retryTask = session.dataTask(with: state.request)
+        register(
+          task: retryTask,
+          request: state.request,
+          maximumBytes: state.maximumBytes,
+          retryCount: state.retryCount + 1,
+          completion: state.completion
+        )
+        retryTask.resume()
+        return
+      }
       finish(
         taskIdentifier: task.taskIdentifier,
         result: .failure(WallpaperDownloadTransportError.transportFailure)
@@ -543,6 +1354,32 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
         taskIdentifier: taskIdentifier,
         result: .failure(WallpaperDownloadTransportError.transportFailure)
       )
+    }
+  }
+
+  private func shouldRetryTransientError(_ error: Error, state: TaskState) -> Bool {
+    guard state.retryCount < Self.maxTransientRetries, state.receivedBytes == 0 else {
+      return false
+    }
+    let nsError = error as NSError
+    guard nsError.domain == NSURLErrorDomain else { return false }
+    return nsError.code == URLError.networkConnectionLost.rawValue
+      || nsError.code == URLError.cannotConnectToHost.rawValue
+  }
+
+  private func cleanupFailureResources(_ state: TaskState) {
+    if state.fileDescriptor >= 0 {
+      _ = closeFileDescriptor(state.fileDescriptor)
+      state.fileDescriptor = -1
+    }
+    state.bufferedCount = 0
+    if let temporaryFile = state.temporaryFile {
+      unlinkFile(at: temporaryFile)
+      state.temporaryFile = nil
+    }
+    if let writeBuffer = state.writeBuffer {
+      state.writeBuffer = nil
+      returnBuffer(writeBuffer)
     }
   }
 
@@ -585,21 +1422,11 @@ private final class WallpaperDownloadSessionDelegate: NSObject, URLSessionDataDe
     }
 
     if case .failure = finalResult {
-      if state.fileDescriptor >= 0 {
-        _ = closeFileDescriptor(state.fileDescriptor)
-        state.fileDescriptor = -1
-      }
-      state.bufferedCount = 0
-      if let temporaryFile = state.temporaryFile {
-        unlinkFile(at: temporaryFile)
-        state.temporaryFile = nil
-      }
+      cleanupFailureResources(state)
       if cancelTask {
         state.task.cancel()
       }
-    }
-
-    if let writeBuffer = state.writeBuffer {
+    } else if let writeBuffer = state.writeBuffer {
       state.writeBuffer = nil
       returnBuffer(writeBuffer)
     }

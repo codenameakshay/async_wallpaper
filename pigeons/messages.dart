@@ -225,6 +225,11 @@ abstract class WallpaperApi {
   @async
   OperationResultData applyWallpaper(StaticWallpaperRequestData request);
 
+  /// Pre-fetches, decodes, transforms, and caches a static wallpaper stream so a subsequent
+  /// [applyWallpaper] call can skip source loading and encoding.
+  @async
+  bool prewarmWallpaper(StaticWallpaperRequestData request);
+
   /// Prepares a video live wallpaper without claiming that it was applied.
   @async
   OperationResultData prepareVideoWallpaper(VideoWallpaperRequestData request);

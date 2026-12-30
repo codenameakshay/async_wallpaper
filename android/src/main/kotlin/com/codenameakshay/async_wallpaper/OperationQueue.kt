@@ -2,8 +2,11 @@ package com.codenameakshay.async_wallpaper
 
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -94,17 +97,25 @@ class OperationQueue(
       priority: Int = Thread.NORM_PRIORITY,
     ): OperationQueue {
       require(threads > 0) { "threads must be positive." }
-      return OperationQueue(
-        Executors.newFixedThreadPool(threads, namedDaemonThreadFactory(namePrefix, priority)),
-      )
+      val pool = ThreadPoolExecutor(
+        threads,
+        threads,
+        IDLE_THREAD_KEEP_ALIVE_SECONDS,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue<Runnable>(),
+        namedDaemonThreadFactory(namePrefix, priority),
+      ).apply {
+        allowCoreThreadTimeOut(true)
+      }
+      return OperationQueue(pool)
     }
 
     internal fun singleWorker(
       namePrefix: String,
       priority: Int = Thread.NORM_PRIORITY,
-    ): OperationQueue = OperationQueue(
-      Executors.newSingleThreadExecutor(namedDaemonThreadFactory(namePrefix, priority)),
-    )
+    ): OperationQueue = fixedPool(1, namePrefix, priority)
+
+    private const val IDLE_THREAD_KEEP_ALIVE_SECONDS = 30L
   }
 }
 

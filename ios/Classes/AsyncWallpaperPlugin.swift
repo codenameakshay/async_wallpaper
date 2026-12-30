@@ -6,9 +6,21 @@ import UIKit
 public class AsyncWallpaperPlugin: NSObject, FlutterPlugin, WallpaperApi {
   private let downloadTransport = WallpaperDownloadTransport()
 
+  public override init() {
+    super.init()
+    DispatchQueue.global(qos: .utility).async {
+      WallpaperDownloadTransport.sweepOrphanedTemporaryFiles()
+    }
+  }
+
   public static func register(with registrar: FlutterPluginRegistrar) {
     let instance = AsyncWallpaperPlugin()
     WallpaperApiSetup.setUp(binaryMessenger: registrar.messenger(), api: instance)
+  }
+
+  public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+    WallpaperApiSetup.setUp(binaryMessenger: registrar.messenger(), api: nil)
+    downloadTransport.cancelAllAndInvalidate()
   }
 
   func getPlatformVersion(completion: @escaping (Result<String, Error>) -> Void) {
@@ -58,6 +70,13 @@ public class AsyncWallpaperPlugin: NSObject, FlutterPlugin, WallpaperApi {
     completion(.success(unsupportedResult(target: request.target, operation: "static wallpaper")))
   }
 
+  func prewarmWallpaper(
+    request: StaticWallpaperRequestData,
+    completion: @escaping (Result<Bool, Error>) -> Void
+  ) {
+    completion(.success(false))
+  }
+
   func prepareVideoWallpaper(
     request: VideoWallpaperRequestData,
     completion: @escaping (Result<OperationResultData, Error>) -> Void
@@ -98,7 +117,14 @@ public class AsyncWallpaperPlugin: NSObject, FlutterPlugin, WallpaperApi {
   }
 
   func downloadWallpaper(url: String, completion: @escaping (Result<Bool, Error>) -> Void) {
-    guard let remoteUrl = URL(string: url) else {
+    guard let remoteUrl = WallpaperDownloadTransport.normalizeHttpsUrl(from: url) else {
+      completeOnMain(.success(false), completion)
+      return
+    }
+    guard hasPhotoLibraryUsageDescription() else {
+      NSLog(
+        "AsyncWallpaper: missing NSPhotoLibraryAddUsageDescription in Info.plist; refusing to access Photos."
+      )
       completeOnMain(.success(false), completion)
       return
     }
@@ -117,7 +143,7 @@ public class AsyncWallpaperPlugin: NSObject, FlutterPlugin, WallpaperApi {
 
         DispatchQueue.global(qos: .userInitiated).async {
           guard let photoUrl = WallpaperDownloadImage.prepareForPhotos(at: imageUrl) else {
-            try? FileManager.default.removeItem(at: imageUrl)
+            unlinkFile(at: imageUrl)
             self.completeOnMain(.success(false), completion)
             return
           }
@@ -127,8 +153,16 @@ public class AsyncWallpaperPlugin: NSObject, FlutterPlugin, WallpaperApi {
             options.shouldMoveFile = true
             let creationRequest = PHAssetCreationRequest.forAsset()
             creationRequest.addResource(with: .photo, fileURL: photoUrl, options: options)
-          }) { saved, _ in
-            try? FileManager.default.removeItem(at: photoUrl)
+          }) { saved, error in
+            if !saved {
+              unlinkFile(at: photoUrl)
+              if let error {
+                NSLog(
+                  "AsyncWallpaper: failed to save wallpaper to Photos: %@",
+                  error.localizedDescription
+                )
+              }
+            }
             self.completeOnMain(.success(saved), completion)
           }
         }
@@ -214,6 +248,16 @@ public class AsyncWallpaperPlugin: NSObject, FlutterPlugin, WallpaperApi {
         completion(result)
       }
     }
+  }
+
+  private func hasPhotoLibraryUsageDescription() -> Bool {
+    if Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") != nil {
+      return true
+    }
+    if #available(iOS 14, *) {
+      return false
+    }
+    return Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryUsageDescription") != nil
   }
 
   private func requestPhotoLibraryPermission(_ completion: @escaping (Bool) -> Void) {

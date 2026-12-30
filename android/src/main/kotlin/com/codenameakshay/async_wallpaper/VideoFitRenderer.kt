@@ -18,6 +18,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Only fitCenter needs the renderer; centerCrop is handled by MediaPlayer itself. */
 internal fun VideoWallpaperScaleMode.usesFitRenderer(): Boolean = this == VideoWallpaperScaleMode.FIT_CENTER
@@ -47,7 +48,10 @@ internal fun fitCenterViewport(videoWidth: Int, videoHeight: Int, surfaceWidth: 
  * lifecycle lock, so the engine can block on [create] and [release] while holding it. [release]
  * waits until the wallpaper surface is disconnected, as `SurfaceHolder.Callback` requires.
  */
-internal class VideoFitRenderer private constructor(private val target: Surface) {
+internal class VideoFitRenderer private constructor(
+  private val target: Surface,
+  private val onUnhealthy: (() -> Unit)? = null,
+) {
   private val thread = HandlerThread("AsyncWallpaperVideoFit").apply { start() }
   private val handler = Handler(thread.looper)
 
@@ -72,6 +76,8 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
   private var surfaceHeight = 0
   private var cachedViewport: RectSpec? = null
   private var hasFrame = false
+  private val releasing = AtomicBoolean(false)
+  private val unhealthy = AtomicBoolean(false)
   @Volatile
   private var released = false
 
@@ -79,11 +85,13 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
   lateinit var inputSurface: Surface
     private set
 
-  fun isUsable(): Boolean = !released && ::inputSurface.isInitialized && inputSurface.isValid
+  fun isUsable(): Boolean =
+    !released && !releasing.get() && !unhealthy.get() && ::inputSurface.isInitialized && inputSurface.isValid
 
   fun resetForNewVideo(width: Int, height: Int) {
+    if (releasing.get() || unhealthy.get()) return
     handler.post {
-      if (released) {
+      if (released || releasing.get() || unhealthy.get()) {
         return@post
       }
       if (width > 0 && height > 0) {
@@ -99,7 +107,9 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
   }
 
   fun setVideoSize(width: Int, height: Int) {
+    if (releasing.get() || unhealthy.get()) return
     handler.post {
+      if (released || releasing.get() || unhealthy.get()) return@post
       videoWidth = width
       videoHeight = height
       cachedViewport = fitCenterViewport(videoWidth, videoHeight, surfaceWidth, surfaceHeight)
@@ -108,7 +118,9 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
   }
 
   fun setSurfaceSize(width: Int, height: Int) {
+    if (releasing.get() || unhealthy.get()) return
     handler.post {
+      if (released || releasing.get() || unhealthy.get()) return@post
       surfaceWidth = width
       surfaceHeight = height
       cachedViewport = fitCenterViewport(videoWidth, videoHeight, surfaceWidth, surfaceHeight)
@@ -116,19 +128,42 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
     }
   }
 
-  /** Releases every GL, EGL, and surface resource and waits until the wallpaper surface is free. */
-  fun release() {
+  /**
+   * Releases every GL, EGL, and surface resource and waits until the wallpaper surface is free.
+   * Returns `true` when the wallpaper surface was cleanly disconnected, or `false` if the render
+   * thread did not finish within [TIMEOUT_MILLIS] (surface must be treated as tainted).
+   */
+  fun release(): Boolean {
+    releasing.set(true)
+    handler.removeCallbacksAndMessages(null)
     val done = CountDownLatch(1)
-    val posted = handler.post {
+    val posted = handler.postAtFrontOfQueue {
       try {
         teardown()
       } finally {
         done.countDown()
       }
     }
-    if (posted && !done.await(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) {
+    if (!posted) {
+      return true
+    }
+    val finished = try {
+      done.await(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+    } catch (_: InterruptedException) {
+      Thread.currentThread().interrupt()
+      false
+    }
+    if (!finished) {
       Log.w(TAG, "The video fit renderer did not release within $TIMEOUT_MILLIS ms")
     }
+    return finished
+  }
+
+  /** Triggers non-blocking teardown after an initialization timeout or interruption. */
+  private fun releaseAsync() {
+    releasing.set(true)
+    handler.removeCallbacksAndMessages(null)
+    handler.postAtFrontOfQueue { teardown() }
   }
 
   private fun initialize(width: Int, height: Int): Boolean {
@@ -244,7 +279,7 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
 
   private fun onFrameAvailable() {
     val texture = surfaceTexture ?: return
-    if (released) {
+    if (released || releasing.get() || unhealthy.get()) {
       return
     }
     try {
@@ -260,7 +295,7 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
 
   /** Clears the whole surface to black, then draws the latest frame inside the fitted rectangle. */
   private fun drawFrame() {
-    if (released || windowSurface == EGL14.EGL_NO_SURFACE) {
+    if (released || releasing.get() || unhealthy.get() || windowSurface == EGL14.EGL_NO_SURFACE) {
       return
     }
     GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
@@ -281,7 +316,11 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
       GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
     if (!EGL14.eglSwapBuffers(display, windowSurface)) {
-      Log.w(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+      val error = EGL14.eglGetError()
+      Log.w(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(error)}")
+      if (isFatalSwapError(error) && unhealthy.compareAndSet(false, true)) {
+        onUnhealthy?.invoke()
+      }
     }
   }
 
@@ -359,6 +398,11 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
     private const val TAG = "VideoFitRenderer"
     private const val TIMEOUT_MILLIS = 1_000L
 
+    internal fun isFatalSwapError(eglError: Int): Boolean =
+      eglError == EGL14.EGL_CONTEXT_LOST ||
+        eglError == EGL14.EGL_BAD_SURFACE ||
+        eglError == EGL14.EGL_BAD_NATIVE_WINDOW
+
     /**
      * Creates the renderer for [target], or returns null when OpenGL ES 2 is unavailable and the
      * renderer has released [target]. The caller then plays to [target] directly.
@@ -367,24 +411,44 @@ internal class VideoFitRenderer private constructor(private val target: Surface)
      * the caller must not attach a second producer to it.
      */
     @Throws(IOException::class)
-    fun create(target: Surface, surfaceWidth: Int, surfaceHeight: Int): VideoFitRenderer? {
-      val renderer = VideoFitRenderer(target)
+    fun create(
+      target: Surface,
+      surfaceWidth: Int,
+      surfaceHeight: Int,
+      onUnhealthy: (() -> Unit)? = null,
+    ): VideoFitRenderer? {
+      val renderer = VideoFitRenderer(target, onUnhealthy)
       val ready = CountDownLatch(1)
       var initialized = false
-      renderer.handler.post {
-        initialized = try {
-          renderer.initialize(surfaceWidth, surfaceHeight)
-        } catch (error: RuntimeException) {
-          Log.w(TAG, "Unable to initialize the video fit renderer", error)
-          false
+      val posted = renderer.handler.post {
+        try {
+          initialized = try {
+            renderer.initialize(surfaceWidth, surfaceHeight)
+          } catch (error: Throwable) {
+            Log.w(TAG, "Unable to initialize the video fit renderer", error)
+            false
+          }
+          if (!initialized) {
+            renderer.teardown()
+          }
+        } finally {
+          ready.countDown()
         }
-        if (!initialized) {
-          renderer.teardown()
-        }
-        ready.countDown()
       }
-      if (!ready.await(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)) {
-        renderer.release()
+      if (!posted) {
+        renderer.releaseAsync()
+        throw IOException("Unable to schedule video fit renderer initialization")
+      }
+      val completed = try {
+        ready.await(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+      } catch (error: InterruptedException) {
+        Thread.currentThread().interrupt()
+        renderer.releaseAsync()
+        throw IOException("Interrupted while initializing the video fit renderer", error)
+      }
+      if (!completed) {
+        // Avoid blocking another TIMEOUT_MILLIS on the caller thread; trigger async teardown.
+        renderer.releaseAsync()
         throw IOException("The video fit renderer did not initialize within $TIMEOUT_MILLIS ms")
       }
       return renderer.takeIf { initialized }

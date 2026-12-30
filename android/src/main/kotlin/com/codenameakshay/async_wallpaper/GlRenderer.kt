@@ -3,21 +3,32 @@ package com.codenameakshay.async_wallpaper
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
+import android.graphics.Rect
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES20
+import android.opengl.GLES30
 import android.opengl.GLUtils
+import android.os.Build
 import android.view.Surface
 import androidx.core.graphics.scale
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.security.MessageDigest
+import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
 
@@ -305,7 +316,7 @@ class GlRenderer(
       if (!makeCurrent(cleanupSurface)) {
         return eglFailure("make pbuffer current")
       }
-      return linkProgram()
+      return linkProgram(allowBinaryCache = false)
     } finally {
       release()
     }
@@ -470,7 +481,15 @@ class GlRenderer(
   }
 
   /** Compiles both shaders and links them into [program] on the current context. */
-  private fun linkProgram(): Result {
+  private fun linkProgram(allowBinaryCache: Boolean = true): Result {
+    val binaryCacheFile = if (allowBinaryCache) resolveProgramBinaryCacheFile() else null
+    if (binaryCacheFile != null) {
+      tryLoadProgramBinary(binaryCacheFile)?.let { loaded ->
+        program = loaded
+        return Result.Success
+      }
+    }
+
     val vertexShader = compileShader(GLES20.GL_VERTEX_SHADER, SAFE_VERTEX_SHADER)
       ?: return shaderCompileFailure(
         ERROR_VERTEX_SHADER_COMPILATION_FAILED,
@@ -509,8 +528,140 @@ class GlRenderer(
         log,
       )
     }
+    if (binaryCacheFile != null) {
+      saveProgramBinaryBestEffort(linkedProgram, binaryCacheFile)
+    }
     program = linkedProgram
     return Result.Success
+  }
+
+  private fun supportsProgramBinary(): Boolean {
+    return runCatching {
+      val extensions = GLES20.glGetString(GLES20.GL_EXTENSIONS).orEmpty()
+      val version = GLES20.glGetString(GLES20.GL_VERSION).orEmpty()
+      val hasExtension = extensions.contains("GL_OES_get_program_binary") || version.contains("OpenGL ES 3.")
+      if (!hasExtension) return@runCatching false
+      val count = IntArray(1)
+      GLES20.glGetIntegerv(GLES30.GL_NUM_PROGRAM_BINARY_FORMATS, count, 0)
+      count[0] > 0
+    }.getOrDefault(false)
+  }
+
+  private fun resolveProgramBinaryCacheFile(): File? {
+    if (!supportsProgramBinary()) return null
+    return runCatching {
+      val cacheDir = File(appContext.cacheDir, PROGRAM_BINARY_CACHE_DIR)
+      val vendor = GLES20.glGetString(GLES20.GL_VENDOR).orEmpty()
+      val renderer = GLES20.glGetString(GLES20.GL_RENDERER).orEmpty()
+      val version = GLES20.glGetString(GLES20.GL_VERSION).orEmpty()
+      val key = sha256Hex(
+        "$SAFE_VERTEX_SHADER\n|\n${configuration.fragmentShader}|$vendor|$renderer|$version|${Build.FINGERPRINT}",
+      )
+      File(cacheDir, "$key.bin")
+    }.getOrNull()
+  }
+
+  private fun tryLoadProgramBinary(cacheFile: File): Int? {
+    if (!cacheFile.isFile) return null
+    val size = cacheFile.length()
+    if (size <= 8L || size > MAX_PROGRAM_BINARY_BYTES) {
+      cacheFile.delete()
+      return null
+    }
+    var loadedProgram = 0
+    return try {
+      val format: Int
+      val binary: ByteArray
+      DataInputStream(FileInputStream(cacheFile).buffered()).use { input ->
+        if (input.readInt() != PROGRAM_BINARY_MAGIC) {
+          cacheFile.delete()
+          return null
+        }
+        format = input.readInt()
+        val len = input.readInt()
+        if (len <= 0 || len.toLong() > MAX_PROGRAM_BINARY_BYTES) {
+          cacheFile.delete()
+          return null
+        }
+        binary = ByteArray(len)
+        input.readFully(binary)
+      }
+      loadedProgram = GLES20.glCreateProgram()
+      if (loadedProgram == 0) return null
+      clearGlErrors()
+      val direct = ByteBuffer.allocateDirect(binary.size).apply {
+        put(binary)
+        position(0)
+      }
+      GLES30.glProgramBinary(loadedProgram, format, direct, binary.size)
+      val linkStatus = IntArray(1)
+      GLES20.glGetProgramiv(loadedProgram, GLES20.GL_LINK_STATUS, linkStatus, 0)
+      val glError = GLES20.glGetError()
+      if (linkStatus[0] == GLES20.GL_TRUE && glError == GLES20.GL_NO_ERROR) {
+        loadedProgram
+      } else {
+        GLES20.glDeleteProgram(loadedProgram)
+        cacheFile.delete()
+        null
+      }
+    } catch (_: Throwable) {
+      if (loadedProgram != 0) {
+        runCatching { GLES20.glDeleteProgram(loadedProgram) }
+      }
+      runCatching { cacheFile.delete() }
+      null
+    }
+  }
+
+  private fun saveProgramBinaryBestEffort(linkedProgram: Int, cacheFile: File) {
+    runCatching {
+      clearGlErrors()
+      val lengthOut = IntArray(1)
+      GLES20.glGetProgramiv(linkedProgram, GLES30.GL_PROGRAM_BINARY_LENGTH, lengthOut, 0)
+      val binLen = lengthOut[0]
+      if (binLen <= 0 || binLen.toLong() > MAX_PROGRAM_BINARY_BYTES || GLES20.glGetError() != GLES20.GL_NO_ERROR) {
+        return
+      }
+      val formatOut = IntArray(1)
+      val actualLength = IntArray(1)
+      val direct = ByteBuffer.allocateDirect(binLen)
+      GLES30.glGetProgramBinary(linkedProgram, binLen, actualLength, 0, formatOut, 0, direct)
+      val writtenLen = actualLength[0]
+      if (writtenLen <= 0 || writtenLen > binLen || GLES20.glGetError() != GLES20.GL_NO_ERROR) {
+        return
+      }
+      val bytes = ByteArray(writtenLen)
+      direct.position(0)
+      direct.get(bytes, 0, writtenLen)
+      val parent = cacheFile.parentFile ?: return
+      if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) return
+      val temp = File(parent, ".tmp-${UUID.randomUUID()}.bin")
+      try {
+        DataOutputStream(FileOutputStream(temp).buffered()).use { out ->
+          out.writeInt(PROGRAM_BINARY_MAGIC)
+          out.writeInt(formatOut[0])
+          out.writeInt(writtenLen)
+          out.write(bytes)
+        }
+        if (!temp.renameTo(cacheFile)) {
+          temp.delete()
+        } else {
+          trimProgramBinaryCache(parent)
+        }
+      } catch (_: Throwable) {
+        temp.delete()
+      }
+    }
+  }
+
+  private fun trimProgramBinaryCache(cacheDir: File) {
+    val files = cacheDir.listFiles { file -> file.isFile && file.name.endsWith(".bin") } ?: return
+    if (files.size <= MAX_PROGRAM_BINARY_CACHE_ENTRIES) return
+    files.sortBy { it.lastModified() }
+    val excess = files.size - MAX_PROGRAM_BINARY_CACHE_ENTRIES
+    for (i in 0 until excess) {
+      files[i].delete()
+    }
   }
 
   /** Returns the shader, or null with [lastShaderLog] set to the log, or to null if none was allocated. */
@@ -606,6 +757,10 @@ class GlRenderer(
   /**
    * Uploads [bitmap] bottom row first. Texture coordinates start at the bottom-left, as `v_uv`
    * does, so `texture2D(u_texture0, v_uv)` shows the image upright.
+   *
+   * Large bitmaps are flipped and uploaded in bounded [UPLOAD_STRIP_ROWS]-row strips via
+   * `GLUtils.texSubImage2D` so peak extra RAM stays ~1 MiB instead of duplicating the full
+   * 16 MiB texture bitmap.
    */
   @Throws(TextureLoadException::class)
   private fun uploadUpright(bitmap: Bitmap) {
@@ -616,9 +771,16 @@ class GlRenderer(
         ?: throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture image could not be converted to RGBA.")
     }
     try {
+      val width = rgba.width
+      val height = rgba.height
+      if (height > UPLOAD_STRIP_ROWS * 2) {
+        if (tryUploadUprightStripped(rgba, width, height)) {
+          return
+        }
+      }
       val flipped = try {
         val flipMatrix = Matrix().apply { setScale(1f, -1f) }
-        Bitmap.createBitmap(rgba, 0, 0, rgba.width, rgba.height, flipMatrix, false)
+        Bitmap.createBitmap(rgba, 0, 0, width, height, flipMatrix, false)
       } catch (_: Exception) {
         null
       }
@@ -639,6 +801,65 @@ class GlRenderer(
       if (rgba !== bitmap) {
         rgba.recycle()
       }
+    }
+  }
+
+  private fun tryUploadUprightStripped(rgba: Bitmap, width: Int, height: Int): Boolean {
+    var stripBitmap: Bitmap? = null
+    return try {
+      clearGlErrors()
+      GLES20.glTexImage2D(
+        GLES20.GL_TEXTURE_2D,
+        0,
+        GLES20.GL_RGBA,
+        width,
+        height,
+        0,
+        GLES20.GL_RGBA,
+        GLES20.GL_UNSIGNED_BYTE,
+        null,
+      )
+      if (GLES20.glGetError() != GLES20.GL_NO_ERROR) {
+        return false
+      }
+      val stripHeight = min(UPLOAD_STRIP_ROWS, height)
+      stripBitmap = Bitmap.createBitmap(width, stripHeight, Bitmap.Config.ARGB_8888)
+      val canvas = Canvas(stripBitmap)
+      val srcRect = Rect(0, 0, width, 0)
+      val dstRect = Rect(0, 0, width, 0)
+      var srcTop = 0
+      while (srcTop < height) {
+        val rows = min(stripHeight, height - srcTop)
+        val targetBitmap = if (rows == stripHeight) {
+          stripBitmap
+        } else {
+          Bitmap.createBitmap(width, rows, Bitmap.Config.ARGB_8888)
+        }
+        try {
+          val drawCanvas = if (targetBitmap === stripBitmap) canvas else Canvas(targetBitmap)
+          targetBitmap.eraseColor(0)
+          srcRect.top = srcTop
+          srcRect.bottom = srcTop + rows
+          dstRect.top = 0
+          dstRect.bottom = rows
+          drawCanvas.save()
+          drawCanvas.scale(1f, -1f, 0f, rows / 2f)
+          drawCanvas.drawBitmap(rgba, srcRect, dstRect, null)
+          drawCanvas.restore()
+          val destY = height - srcTop - rows
+          GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, destY, targetBitmap)
+        } finally {
+          if (targetBitmap !== stripBitmap) {
+            targetBitmap.recycle()
+          }
+        }
+        srcTop += rows
+      }
+      true
+    } catch (_: Exception) {
+      false
+    } finally {
+      stripBitmap?.recycle()
     }
   }
 
@@ -702,6 +923,33 @@ class GlRenderer(
     }
     if (length <= 0L) {
       throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture source is not a decodable image.")
+    }
+    // Single-pass decode + exact resize via ImageDecoder on API 28+ avoids allocating an
+    // intermediate full-size bitmap before scaleToTextureLimit().
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val decoded = runCatching {
+        val maximumDimension = min(ShaderProgramValidator.MAX_TEXTURE_DIMENSION, maxTextureSize)
+        val source = ImageDecoder.createSource(file)
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+          decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+          val srcW = info.size.width
+          val srcH = info.size.height
+          if (srcW > 0 && srcH > 0) {
+            val scale = BitmapTransformMath.scaleToFit(
+              srcW,
+              srcH,
+              maximumDimension,
+              ShaderProgramValidator.MAX_TEXTURE_PIXELS,
+            )
+            if (scale < 1.0) {
+              decoder.setTargetSize(max(1, (srcW * scale).toInt()), max(1, (srcH * scale).toInt()))
+            }
+          }
+        }
+      }.getOrNull()
+      if (decoded != null && decoded.width > 0 && decoded.height > 0) {
+        return scaleToTextureLimit(decoded)
+      }
     }
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
@@ -931,7 +1179,28 @@ class GlRenderer(
     private const val POSITION_COMPONENTS = 2
     private const val VERTEX_COUNT = 4
     private const val MAX_SAMPLE_SIZE = 1 shl 30
+    private const val UPLOAD_STRIP_ROWS = 64
+    private const val PROGRAM_BINARY_CACHE_DIR = "aw_gl_program_cache"
+    private const val PROGRAM_BINARY_MAGIC = 0x41574731 // "AWG1"
+    private const val MAX_PROGRAM_BINARY_BYTES = 2L * 1024L * 1024L
+    private const val MAX_PROGRAM_BINARY_CACHE_ENTRIES = 32
     internal const val MAX_GL_LOG_CHARS = 1024
+
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    private val threadLocalSha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
+    private fun sha256Hex(value: String): String {
+      val md = threadLocalSha256.get()!!
+      md.reset()
+      val digest = md.digest(value.toByteArray(Charsets.UTF_8))
+      val chars = CharArray(digest.size * 2)
+      for (i in digest.indices) {
+        val v = digest[i].toInt() and 0xFF
+        chars[i * 2] = HEX_CHARS[v ushr 4]
+        chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+      }
+      return String(chars)
+    }
 
     internal const val ERROR_EGL_UNAVAILABLE = "egl-unavailable"
     private const val ERROR_EGL_INITIALIZATION_FAILED = "egl-initialization-failed"

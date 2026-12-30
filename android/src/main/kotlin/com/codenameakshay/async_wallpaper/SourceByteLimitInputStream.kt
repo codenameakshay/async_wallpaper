@@ -13,6 +13,14 @@ internal class SourceByteLimitInputStream(
   private var bytesRead = 0L
   private var exceeded = false
 
+  override fun markSupported(): Boolean = false
+
+  override fun mark(readlimit: Int) = Unit
+
+  override fun reset() {
+    throw IOException("mark/reset not supported")
+  }
+
   override fun read(): Int {
     checkLimit()
     val value = super.read()

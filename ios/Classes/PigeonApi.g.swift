@@ -1135,6 +1135,9 @@ protocol WallpaperApi {
   func getCapabilities(completion: @escaping (Result<WallpaperCapabilitiesData, Error>) -> Void)
   /// Applies a static wallpaper using the structured 3.2 transport contract.
   func applyWallpaper(request: StaticWallpaperRequestData, completion: @escaping (Result<OperationResultData, Error>) -> Void)
+  /// Pre-fetches, decodes, transforms, and caches a static wallpaper stream so a subsequent
+  /// [applyWallpaper] call can skip source loading and encoding.
+  func prewarmWallpaper(request: StaticWallpaperRequestData, completion: @escaping (Result<Bool, Error>) -> Void)
   /// Prepares a video live wallpaper without claiming that it was applied.
   func prepareVideoWallpaper(request: VideoWallpaperRequestData, completion: @escaping (Result<OperationResultData, Error>) -> Void)
   /// Opens the live-wallpaper UI and reports that distinct outcome.
@@ -1229,6 +1232,25 @@ class WallpaperApiSetup {
       }
     } else {
       applyWallpaperChannel.setMessageHandler(nil)
+    }
+    /// Pre-fetches, decodes, transforms, and caches a static wallpaper stream so a subsequent
+    /// [applyWallpaper] call can skip source loading and encoding.
+    let prewarmWallpaperChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.async_wallpaper.WallpaperApi.prewarmWallpaper\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      prewarmWallpaperChannel.setMessageHandler { message, reply in
+        let args = message as! [Any?]
+        let requestArg = args[0] as! StaticWallpaperRequestData
+        api.prewarmWallpaper(request: requestArg) { result in
+          switch result {
+          case .success(let res):
+            reply(wrapResult(res))
+          case .failure(let error):
+            reply(wrapError(error))
+          }
+        }
+      }
+    } else {
+      prewarmWallpaperChannel.setMessageHandler(nil)
     }
     /// Prepares a video live wallpaper without claiming that it was applied.
     let prepareVideoWallpaperChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.async_wallpaper.WallpaperApi.prepareVideoWallpaper\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)

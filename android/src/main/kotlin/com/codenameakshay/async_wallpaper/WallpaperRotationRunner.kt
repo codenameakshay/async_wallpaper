@@ -35,23 +35,35 @@ internal object WallpaperRotationRunner {
     val config = store.getConfig() ?: return true
     when (reason) {
       WallpaperRotationScheduler.REASON_BOOT -> {
+        val operations = ArrayList<androidx.work.Operation>(2)
         if (config.enableIntervalTrigger) {
-          WallpaperRotationScheduler.schedulePeriodic(context, config.intervalMinutes, currentGeneration)
+          operations += WallpaperRotationScheduler.schedulePeriodic(context, config.intervalMinutes, currentGeneration)
           store.setNextRunEpochMs(
             System.currentTimeMillis() + config.intervalMinutes.toLong() * 60_000L,
           )
         } else {
-          WallpaperRotationScheduler.cancelPeriodic(context)
+          operations += WallpaperRotationScheduler.cancelPeriodic(context)
           store.setNextRunEpochMs(0L)
         }
         if (config.enableChargingTrigger) {
-          WallpaperRotationScheduler.scheduleCharging(context, config.intervalMinutes, currentGeneration)
+          operations += WallpaperRotationScheduler.scheduleCharging(context, config.intervalMinutes, currentGeneration)
         } else {
-          WallpaperRotationScheduler.cancelCharging(context)
+          operations += WallpaperRotationScheduler.cancelCharging(context)
         }
         reconcileTimeOfDay(context, config, currentGeneration)
+        WallpaperRotationScheduler.await(operations)
       }
-      WallpaperRotationScheduler.REASON_CLOCK_CHANGE -> reconcileTimeOfDay(context, config, currentGeneration)
+      WallpaperRotationScheduler.REASON_CLOCK_CHANGE -> {
+        reconcileTimeOfDay(context, config, currentGeneration)
+        if (config.enableIntervalTrigger) {
+          val nowMs = System.currentTimeMillis()
+          val intervalMs = config.intervalMinutes.toLong() * 60_000L
+          val existingNext = store.getNextRunEpochMs()
+          if (existingNext <= nowMs || existingNext > nowMs + intervalMs) {
+            store.setNextRunEpochMs(nowMs + intervalMs)
+          }
+        }
+      }
       WallpaperRotationScheduler.REASON_TIME_OF_DAY -> {
         if (!config.enableTimeOfDayTrigger) {
           WallpaperRotationScheduler.cancelTimeOfDay(context)

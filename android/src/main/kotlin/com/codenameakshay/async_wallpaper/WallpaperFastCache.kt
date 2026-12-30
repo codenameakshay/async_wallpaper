@@ -1,14 +1,27 @@
 package com.codenameakshay.async_wallpaper
 
+import android.app.WallpaperColors
 import android.app.WallpaperManager
+import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.system.Os
+import android.system.OsConstants
+import androidx.core.net.toUri
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
@@ -16,9 +29,13 @@ import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.CRC32
 
 /**
  * [ByteArrayOutputStream] exposing its backing array so callers can feed [WallpaperManager.setStream]
@@ -36,19 +53,24 @@ internal class DirectByteArrayOutputStream(
 
 /**
  * Thread-safe, zero-dependency process cache accelerating static wallpaper loads and applications:
- * 1. Bounded RAM (8 MiB) + disk (32 MiB) cache for verified, decoded HTTPS 200 image payloads whose
- *    response explicitly declares HTTP freshness (`Cache-Control: max-age=<N>` or future `Expires`).
- * 2. Bounded RAM (8 MiB) cache for display-sized, EXIF-normalized streams keyed by content digest.
- * 3. Authoritative [WallpaperManager.getWallpaperId] tracking for idempotent re-apply short-circuits.
- *
- * Automatically registers a [ComponentCallbacks2] listener to evict RAM caches under memory pressure
- * or when the app UI moves to the background.
+ * 1. Bounded dynamic RAM + disk (32 MiB) cache for verified, decoded HTTPS 200 image payloads whose
+ *    response declares HTTP freshness (`Cache-Control: max-age=<N>` or future `Expires`), plus
+ *    conditional revalidation (`ETag` / `Last-Modified` -> 304 Not Modified) when not `no-store`.
+ * 2. Bounded dynamic RAM + persistent disk (24 MiB) cache for display-sized, EXIF-normalized
+ *    streams keyed by content digest.
+ * 3. Authoritative [WallpaperManager.getWallpaperId] tracking with live-wallpaper & non-monotonic
+ *    OEM guards and eager OS change invalidation.
+ * 4. Singleflight in-flight URL request coalescing to deduplicate concurrent downloads of the same URL.
  */
 internal object WallpaperFastCache {
   data class CachedUrlEntry(
     val bytes: ByteArray,
     val contentType: String?,
     val expiresAtEpochMs: Long,
+    val etag: String? = null,
+    val lastModified: String? = null,
+    val contentFingerprint: String = bytesFingerprint(bytes),
+    val expiresAtElapsedMs: Long = 0L,
   )
 
   private data class AppliedRecord(
@@ -62,34 +84,68 @@ internal object WallpaperFastCache {
     val mirrorsSystemWallpaper: Boolean = false,
   )
 
-  private const val URL_MEMORY_CACHE_BYTES = 8 * 1024 * 1024
+  private const val MAX_URL_MEMORY_CACHE_BYTES = 8 * 1024 * 1024
+  private const val MAX_PREPARED_STREAM_CACHE_BYTES = 8 * 1024 * 1024
+  private const val MIN_RAM_CACHE_BYTES = 1 * 1024 * 1024
   private const val URL_DISK_CACHE_BYTES = 32L * 1024L * 1024L
   private const val URL_DISK_CACHE_TRIM_TARGET_BYTES = 24L * 1024L * 1024L
-  private const val MAX_RAM_ENTRY_BYTES = 6 * 1024 * 1024
-  private const val PREPARED_STREAM_CACHE_BYTES = 8 * 1024 * 1024
+  private const val PREPARED_DISK_CACHE_BYTES = 24L * 1024L * 1024L
+  private const val PREPARED_DISK_CACHE_TRIM_TARGET_BYTES = 18L * 1024L * 1024L
   private const val DISK_CACHE_DIR_NAME = "aw_url_cache"
-  private const val DISK_MAGIC = 0x41575532 // "AWU2" (includes expiresAtEpochMs)
-  private const val MAX_CONTENT_TYPE_BYTES = 256
+  private const val PREPARED_DISK_CACHE_DIR_NAME = "aw_prepared_cache"
+  private const val URL_DISK_MAGIC = 0x41575533 // "AWU3" (expiry + ct + etag + lm + fp + payload + crc32)
+  private const val PREPARED_DISK_MAGIC = 0x41575031 // "AWP1" (payload + crc32)
+  private const val MAX_HEADER_FIELD_BYTES = 512
   private const val MAX_FRESHNESS_SECONDS = 30L * 24L * 60L * 60L // Cap cache entries at 30 days
+  private const val MAX_FRESHNESS_MILLIS = MAX_FRESHNESS_SECONDS * 1_000L
+  private const val LAZY_TOUCH_INTERVAL_MS = 60_000L
+  private const val MAX_VERIFIED_PASSTHROUGH_ENTRIES = 128
 
-  private val urlMemoryCache = ByteLruCache<CachedUrlEntry>(URL_MEMORY_CACHE_BYTES) {
+  private val dynamicRamBudgetBytes: Int = computeDynamicRamBudget(Runtime.getRuntime().maxMemory())
+  private val urlMemoryCacheLimitBytes: Int = minOf(MAX_URL_MEMORY_CACHE_BYTES, dynamicRamBudgetBytes)
+  private val preparedMemoryCacheLimitBytes: Int = minOf(MAX_PREPARED_STREAM_CACHE_BYTES, dynamicRamBudgetBytes)
+  private val maxRamEntryBytes: Int = minOf(6 * 1024 * 1024, dynamicRamBudgetBytes)
+
+  private val urlMemoryCache = ByteLruCache<CachedUrlEntry>(urlMemoryCacheLimitBytes) {
     it.bytes.size.coerceAtLeast(1)
   }
 
-  private val preparedStreamCache = ByteLruCache<ByteArray>(PREPARED_STREAM_CACHE_BYTES) {
+  private val preparedStreamCache = ByteLruCache<ByteArray>(preparedMemoryCacheLimitBytes) {
     it.size.coerceAtLeast(1)
   }
 
+  private val verifiedPassthroughCache = ByteLruCache<Boolean>(MAX_VERIFIED_PASSTHROUGH_ENTRIES) { 1 }
+
   private val appliedByFlag = ConcurrentHashMap<Int, AppliedRecord>()
+  private val nonMonotonicWallpaperIds = AtomicBoolean(false)
 
   private val trimCallbackRegistered = AtomicBoolean(false)
+  private val wallpaperObserverRegistered = AtomicBoolean(false)
 
   private val diskWriteLock = Any()
+  private val diskGeneration = AtomicLong(0L)
+
+  private val inFlightUrlFetches = ConcurrentHashMap<String, CompletableFuture<Any>>()
+
+  private val sha256Local = object : ThreadLocal<MessageDigest>() {
+    override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+  }
 
   private val diskWriterExecutor = Executors.newSingleThreadExecutor { runnable ->
     Thread(runnable, "async-wallpaper-cache-io").apply {
       isDaemon = true
     }
+  }
+
+  internal fun computeDynamicRamBudget(maxHeapBytes: Long): Int {
+    if (maxHeapBytes <= 0L || maxHeapBytes == Long.MAX_VALUE) {
+      return MAX_URL_MEMORY_CACHE_BYTES
+    }
+    val budget = (maxHeapBytes / 24L).coerceIn(
+      MIN_RAM_CACHE_BYTES.toLong(),
+      MAX_URL_MEMORY_CACHE_BYTES.toLong(),
+    )
+    return budget.toInt()
   }
 
   fun isNoStore(cacheControl: String?): Boolean {
@@ -142,7 +198,7 @@ internal object WallpaperFastCache {
     if (!expiresHeader.isNullOrBlank()) {
       val expiresMs = parseHttpDate(expiresHeader.trim())
       if (expiresMs != null && expiresMs > nowMs) {
-        val maxAllowed = nowMs + MAX_FRESHNESS_SECONDS * 1_000L
+        val maxAllowed = nowMs + MAX_FRESHNESS_MILLIS
         return expiresMs.coerceAtMost(maxAllowed)
       }
     }
@@ -176,11 +232,7 @@ internal object WallpaperFastCache {
       context.applicationContext.registerComponentCallbacks(
         object : ComponentCallbacks2 {
           override fun onTrimMemory(level: Int) {
-            when {
-              level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> evictMemoryCaches()
-              level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> evictMemoryCaches()
-              level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> trimMemoryCachesToHalf()
-            }
+            applyMemoryTrimLevel(level)
           }
 
           override fun onConfigurationChanged(newConfig: Configuration) = Unit
@@ -196,14 +248,81 @@ internal object WallpaperFastCache {
     }
   }
 
+  /**
+   * Preserves half of the RAM cache on [ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN] (which fires
+   * every time a user presses Home to inspect a newly applied wallpaper), evicting completely only
+   * under genuine background or critical memory pressure.
+   */
+  @Suppress("DEPRECATION")
+  internal fun applyMemoryTrimLevel(level: Int) {
+    when {
+      level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> evictMemoryCaches()
+      level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> trimMemoryCachesToHalf()
+      level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> evictMemoryCaches()
+      level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> trimMemoryCachesToHalf()
+    }
+  }
+
+  /**
+   * Registers eager OS wallpaper-change invalidation listeners so external wallpaper changes drop
+   * stale entries from [appliedByFlag]. [isAlreadyApplied] still checks the authoritative OS
+   * `getWallpaperId` to prevent async broadcast races.
+   */
+  fun registerWallpaperChangeObserver(context: Context?) {
+    if (context == null || !wallpaperObserverRegistered.compareAndSet(false, true)) return
+    val appContext = context.applicationContext
+    var registeredAny = false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+      runCatching {
+        val manager = WallpaperManager.getInstance(appContext)
+        val mainHandler = Handler(Looper.getMainLooper())
+        manager.addOnColorsChangedListener(
+          object : WallpaperManager.OnColorsChangedListener {
+            override fun onColorsChanged(colors: WallpaperColors?, which: Int) {
+              if ((which and WallpaperManager.FLAG_SYSTEM) != 0) {
+                appliedByFlag.remove(WallpaperManager.FLAG_SYSTEM)
+              }
+              if ((which and WallpaperManager.FLAG_LOCK) != 0) {
+                appliedByFlag.remove(WallpaperManager.FLAG_LOCK)
+              }
+            }
+          },
+          mainHandler,
+        )
+        registeredAny = true
+      }
+    }
+    runCatching {
+      @Suppress("DEPRECATION")
+      val filter = IntentFilter(Intent.ACTION_WALLPAPER_CHANGED)
+      val receiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+          appliedByFlag.clear()
+        }
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        appContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("UnspecifiedRegisterReceiverFlag")
+        appContext.registerReceiver(receiver, filter)
+      }
+      registeredAny = true
+    }
+    if (!registeredAny) {
+      wallpaperObserverRegistered.set(false)
+    }
+  }
+
   fun evictMemoryCaches() {
     urlMemoryCache.evictAll()
     preparedStreamCache.evictAll()
+    verifiedPassthroughCache.evictAll()
+    IoBufferPool.clear()
   }
 
   private fun trimMemoryCachesToHalf() {
-    urlMemoryCache.trimToMaxBytes(URL_MEMORY_CACHE_BYTES / 2)
-    preparedStreamCache.trimToMaxBytes(PREPARED_STREAM_CACHE_BYTES / 2)
+    urlMemoryCache.trimToMaxBytes(urlMemoryCacheLimitBytes / 2)
+    preparedStreamCache.trimToMaxBytes(preparedMemoryCacheLimitBytes / 2)
   }
 
   fun getUrl(url: String, nowMs: Long = System.currentTimeMillis()): CachedUrlEntry? =
@@ -214,20 +333,42 @@ internal object WallpaperFastCache {
     url: String,
     nowMs: Long = System.currentTimeMillis(),
   ): CachedUrlEntry? {
+    val nowElapsed = safeElapsedRealtime()
     urlMemoryCache.get(url)?.let { entry ->
-      if (nowMs < entry.expiresAtEpochMs) {
+      if (isEntryFresh(entry, nowMs, nowElapsed)) {
         return entry
       }
-      urlMemoryCache.remove(url)
+      if (!hasConditionalValidators(entry)) {
+        urlMemoryCache.remove(url)
+      }
     }
     if (context == null) return null
 
-    val diskEntry = readUrlFromDisk(context, url, nowMs) ?: return null
-    if (diskEntry.bytes.size <= MAX_RAM_ENTRY_BYTES) {
+    val diskEntry = readUrlFromDisk(context, url, nowMs, allowStaleForRevalidation = false) ?: return null
+    if (diskEntry.bytes.size <= maxRamEntryBytes) {
       registerMemoryTrimCallback(context)
       urlMemoryCache.put(url, diskEntry)
     }
     return diskEntry
+  }
+
+  /**
+   * Returns a cached entry carrying an `ETag` or `Last-Modified` validator even when expired, so
+   * callers can issue a conditional `If-None-Match` / `If-Modified-Since` GET and handle 304.
+   */
+  fun getUrlForRevalidation(
+    context: Context?,
+    url: String,
+    nowMs: Long = System.currentTimeMillis(),
+  ): CachedUrlEntry? {
+    urlMemoryCache.get(url)?.let { entry ->
+      if (hasConditionalValidators(entry)) {
+        return entry
+      }
+    }
+    if (context == null) return null
+    val diskEntry = readUrlFromDisk(context, url, nowMs, allowStaleForRevalidation = true) ?: return null
+    return diskEntry.takeIf { hasConditionalValidators(it) }
   }
 
   fun putUrl(
@@ -238,55 +379,240 @@ internal object WallpaperFastCache {
     expiresAtEpochMs: Long,
     nowMs: Long = System.currentTimeMillis(),
   ) {
-    if (bytes.isEmpty() || expiresAtEpochMs <= nowMs) return
-    registerMemoryTrimCallback(context)
-    val entry = CachedUrlEntry(
+    putUrl(
+      context = context,
+      url = url,
       bytes = bytes,
       contentType = contentType,
       expiresAtEpochMs = expiresAtEpochMs,
+      nowMs = nowMs,
+      etag = null,
+      lastModified = null,
+      contentFingerprint = null,
+      noStore = false,
     )
-    if (bytes.size <= MAX_RAM_ENTRY_BYTES) {
+  }
+
+  fun putUrl(
+    context: Context?,
+    url: String,
+    bytes: ByteArray,
+    contentType: String?,
+    expiresAtEpochMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    etag: String? = null,
+    lastModified: String? = null,
+    contentFingerprint: String? = null,
+    noStore: Boolean = false,
+  ) {
+    if (bytes.isEmpty() || noStore) return
+    val cleanEtag = etag?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_HEADER_FIELD_BYTES }
+    val cleanLastModified = lastModified?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_HEADER_FIELD_BYTES }
+    val hasValidators = cleanEtag != null || cleanLastModified != null
+    val clampedExpiry = if (expiresAtEpochMs > nowMs) {
+      expiresAtEpochMs.coerceAtMost(nowMs + MAX_FRESHNESS_MILLIS)
+    } else {
+      0L
+    }
+    if (clampedExpiry <= nowMs && !hasValidators) return
+
+    registerMemoryTrimCallback(context)
+    val fp = contentFingerprint ?: bytesFingerprint(bytes)
+    val elapsedNow = safeElapsedRealtime()
+    val expiresAtElapsed = if (clampedExpiry > nowMs && elapsedNow > 0L) {
+      elapsedNow + (clampedExpiry - nowMs)
+    } else {
+      0L
+    }
+    val entry = CachedUrlEntry(
+      bytes = bytes,
+      contentType = contentType,
+      expiresAtEpochMs = clampedExpiry,
+      etag = cleanEtag,
+      lastModified = cleanLastModified,
+      contentFingerprint = fp,
+      expiresAtElapsedMs = expiresAtElapsed,
+    )
+    if (bytes.size <= maxRamEntryBytes) {
       urlMemoryCache.put(url, entry)
     }
     if (context != null && bytes.size.toLong() <= URL_DISK_CACHE_BYTES) {
       val cacheDir = context.applicationContext.cacheDir
+      val generation = diskGeneration.get()
       diskWriterExecutor.execute {
-        writeUrlToDisk(cacheDir, url, bytes, contentType, expiresAtEpochMs)
+        writeUrlToDisk(cacheDir, url, entry, generation)
       }
     }
   }
 
   fun getPreparedStream(key: String): ByteArray? = preparedStreamCache.get(key)
 
+  fun getPreparedStream(context: Context?, key: String): ByteArray? {
+    preparedStreamCache.get(key)?.let { return it }
+    if (context == null) return null
+    val diskBytes = readPreparedStreamFromDisk(context, key) ?: return null
+    if (diskBytes.size <= maxRamEntryBytes) {
+      registerMemoryTrimCallback(context)
+      preparedStreamCache.put(key, diskBytes)
+    }
+    return diskBytes
+  }
+
   fun putPreparedStream(key: String, encodedBytes: ByteArray, context: Context? = null) {
-    if (encodedBytes.isEmpty() || encodedBytes.size > MAX_RAM_ENTRY_BYTES) return
+    if (encodedBytes.isEmpty()) return
     registerMemoryTrimCallback(context)
-    preparedStreamCache.put(key, encodedBytes)
+    if (encodedBytes.size <= maxRamEntryBytes) {
+      preparedStreamCache.put(key, encodedBytes)
+    }
+    if (context != null && encodedBytes.size.toLong() <= PREPARED_DISK_CACHE_BYTES) {
+      val cacheDir = context.applicationContext.cacheDir
+      val generation = diskGeneration.get()
+      val bytesToWrite = encodedBytes
+      diskWriterExecutor.execute {
+        writePreparedStreamToDisk(cacheDir, key, bytesToWrite, generation)
+      }
+    }
+  }
+
+  fun isPassthroughVerified(fingerprint: String): Boolean =
+    verifiedPassthroughCache.get(fingerprint) == true
+
+  fun markPassthroughVerified(fingerprint: String) {
+    verifiedPassthroughCache.put(fingerprint, true)
+  }
+
+  /**
+   * Deduplicates concurrent in-flight network fetches for the same [key]. Only one leader executes
+   * [fetch]; concurrent callers for the same [key] await the leader's result.
+   */
+  @Suppress("UNCHECKED_CAST")
+  fun <T : Any> coalesceUrlFetch(key: String, fetch: () -> T): T {
+    val mine = CompletableFuture<Any>()
+    val existing = inFlightUrlFetches.putIfAbsent(key, mine)
+    if (existing != null) {
+      return try {
+        existing.get() as T
+      } catch (error: ExecutionException) {
+        val cause = error.cause ?: error
+        if (cause is RuntimeException) throw cause
+        if (cause is IOException) throw cause
+        if (cause is Error) throw cause
+        throw IOException("Coalesced URL fetch failed.", cause)
+      } catch (error: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw IOException("Coalesced URL fetch interrupted.", error)
+      }
+    }
+    return try {
+      val result = fetch()
+      mine.complete(result)
+      result
+    } catch (error: Throwable) {
+      mine.completeExceptionally(error)
+      throw error
+    } finally {
+      inFlightUrlFetches.remove(key, mine)
+    }
   }
 
   /**
    * Computes a content-based fingerprint for local files and in-memory byte arrays.
    *
    * URLs intentionally return `null` here: a URL string is never a stable content key unless its
-   * response has a fresh, unexpired cache entry (in which case callers compute [bytesFingerprint]
-   * over the cached bytes).
+   * response has a fresh, unexpired cache entry (in which case callers read `entry.contentFingerprint`).
    */
-  fun sourceFingerprint(source: WallpaperSourceData): String? {
+  fun sourceFingerprint(source: WallpaperSourceData): String? =
+    sourceFingerprint(context = null, source = source)
+
+  fun sourceFingerprint(context: Context?, source: WallpaperSourceData): String? {
     return when (source.kind) {
       WallpaperSourceKindData.FILE_PATH -> {
         val path = source.filePath?.takeIf { it.isNotBlank() } ?: return null
-        val file = File(path)
-        if (!file.isFile || !file.canRead()) return null
-        val length = file.length()
-        if (length <= 0L) return null
-        "file:${file.absolutePath}:$length:${file.lastModified()}"
+        statFileFingerprint(path)
       }
       WallpaperSourceKindData.BYTES -> {
         val bytes = source.bytes?.takeIf { it.isNotEmpty() } ?: return null
         bytesFingerprint(bytes)
       }
-      WallpaperSourceKindData.URL, WallpaperSourceKindData.CONTENT_URI, null -> null
+      WallpaperSourceKindData.CONTENT_URI -> {
+        if (context == null) return null
+        val rawUri = source.contentUri?.takeIf { it.isNotBlank() } ?: return null
+        contentUriFingerprint(context, rawUri)
+      }
+      WallpaperSourceKindData.URL, null -> null
     }
+  }
+
+  /**
+   * Single-syscall POSIX `Os.stat` + `Os.access` file fingerprint including `(st_dev, st_ino,
+   * st_size, st_mtim)` so in-place atomic renames and sub-second edits never collide. Falls back
+   * cleanly to `java.io.File` on local JVM unit tests where `android.system.Os` is unimplemented.
+   */
+  internal fun statFileFingerprint(path: String): String? {
+    val canonicalOrAbs = File(path).absolutePath
+    try {
+      val st = Os.stat(canonicalOrAbs)
+      if (!OsConstants.S_ISREG(st.st_mode) || st.st_size <= 0L) {
+        return null
+      }
+      if (!Os.access(canonicalOrAbs, OsConstants.R_OK)) {
+        return null
+      }
+      return formatStatFingerprint("file:$canonicalOrAbs", st)
+    } catch (_: android.system.ErrnoException) {
+      return null
+    } catch (_: Throwable) {
+      // Fallback for JVM unit tests where android.system.Os is stubbed.
+      val file = File(canonicalOrAbs)
+      if (!file.isFile || !file.canRead()) return null
+      val length = file.length()
+      if (length <= 0L) return null
+      return "file:$canonicalOrAbs:$length:${file.lastModified()}"
+    }
+  }
+
+  /** Computes an inode-accurate fingerprint directly from an already-open [FileDescriptor]. */
+  internal fun fstatFingerprint(prefix: String, fd: FileDescriptor): String? {
+    return try {
+      val st = Os.fstat(fd)
+      if (!OsConstants.S_ISREG(st.st_mode) || st.st_size <= 0L || st.st_ino == 0L) {
+        return null
+      }
+      formatStatFingerprint(prefix, st)
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun contentUriFingerprint(context: Context, rawUri: String): String? {
+    val uri: Uri = try {
+      rawUri.toUri()
+    } catch (_: Throwable) {
+      return null
+    }
+    if (!uri.scheme.equals("content", ignoreCase = true) || uri.authority.isNullOrBlank()) {
+      return null
+    }
+    return try {
+      context.applicationContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+        fstatFingerprint("content:$rawUri", afd.fileDescriptor)
+      }
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  private fun formatStatFingerprint(prefix: String, st: android.system.StructStat): String {
+    val mtimeSec: Long
+    val mtimeNsec: Long
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+      mtimeSec = st.st_mtim.tv_sec
+      mtimeNsec = st.st_mtim.tv_nsec
+    } else {
+      mtimeSec = st.st_mtime
+      mtimeNsec = 0L
+    }
+    return "$prefix:${st.st_dev}:${st.st_ino}:${st.st_size}:$mtimeSec:$mtimeNsec"
   }
 
   fun bytesFingerprint(bytes: ByteArray): String {
@@ -303,6 +629,14 @@ internal object WallpaperFastCache {
 
   fun recordApplied(flag: Int, wallpaperId: Int, cacheKey: String) {
     if (wallpaperId <= 0) return
+    val previous = appliedByFlag[flag]
+    if (previous != null && previous.wallpaperId == wallpaperId && previous.cacheKey != cacheKey) {
+      // Buggy OEM returned the exact same wallpaperId for two different wallpapers; disable
+      // idempotent short-circuiting for this session rather than risk false APPLIED returns.
+      nonMonotonicWallpaperIds.set(true)
+      appliedByFlag.clear()
+      return
+    }
     appliedByFlag[flag] = AppliedRecord(wallpaperId = wallpaperId, cacheKey = cacheKey)
   }
 
@@ -324,6 +658,7 @@ internal object WallpaperFastCache {
     flag: Int,
     cacheKey: String,
   ): Boolean {
+    if (nonMonotonicWallpaperIds.get()) return false
     val recorded = appliedByFlag[flag] ?: return false
     if (recorded.wallpaperId <= 0 || recorded.cacheKey != cacheKey) {
       return false
@@ -336,136 +671,410 @@ internal object WallpaperFastCache {
           false
         } else {
           val currentHomeId = wallpaperManager.getWallpaperId(WallpaperManager.FLAG_SYSTEM)
-          currentHomeId > 0 && currentHomeId == recorded.wallpaperId
+          currentHomeId > 0 &&
+            currentHomeId == recorded.wallpaperId &&
+            isStaticWallpaperActive(wallpaperManager, WallpaperManager.FLAG_SYSTEM)
         }
       } else {
-        currentId > 0 && currentId == recorded.wallpaperId
+        currentId > 0 &&
+          currentId == recorded.wallpaperId &&
+          isStaticWallpaperActive(wallpaperManager, flag)
       }
     } catch (_: Throwable) {
       false
     }
   }
 
+  /**
+   * Checks whether BOTH home and lock screens already display [cacheKey], sharing the single
+   * `FLAG_SYSTEM` Binder IPC when the lock screen mirrors home (2 Binder IPCs instead of 3).
+   */
+  fun isBothAlreadyApplied(
+    wallpaperManager: WallpaperManager,
+    cacheKey: String,
+  ): Boolean {
+    if (nonMonotonicWallpaperIds.get()) return false
+    val homeRec = appliedByFlag[WallpaperManager.FLAG_SYSTEM] ?: return false
+    val lockRec = appliedByFlag[WallpaperManager.FLAG_LOCK] ?: return false
+    if (
+      homeRec.wallpaperId <= 0 ||
+      homeRec.cacheKey != cacheKey ||
+      lockRec.wallpaperId <= 0 ||
+      lockRec.cacheKey != cacheKey
+    ) {
+      return false
+    }
+    return try {
+      val currentHomeId = wallpaperManager.getWallpaperId(WallpaperManager.FLAG_SYSTEM)
+      if (currentHomeId <= 0 || currentHomeId != homeRec.wallpaperId) {
+        return false
+      }
+      if (!isStaticWallpaperActive(wallpaperManager, WallpaperManager.FLAG_SYSTEM)) {
+        return false
+      }
+      val currentLockId = wallpaperManager.getWallpaperId(WallpaperManager.FLAG_LOCK)
+      if (lockRec.mirrorsSystemWallpaper) {
+        currentLockId <= 0 && currentHomeId == lockRec.wallpaperId
+      } else {
+        currentLockId > 0 &&
+          currentLockId == lockRec.wallpaperId &&
+          isStaticWallpaperActive(wallpaperManager, WallpaperManager.FLAG_LOCK)
+      }
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  internal fun isNonMonotonicDetected(): Boolean = nonMonotonicWallpaperIds.get()
+
+  private fun isStaticWallpaperActive(wallpaperManager: WallpaperManager, flag: Int): Boolean {
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        wallpaperManager.getWallpaperInfo(flag) == null
+      } else if (flag == WallpaperManager.FLAG_SYSTEM) {
+        wallpaperManager.wallpaperInfo == null
+      } else {
+        // On API 24-33, getWallpaperInfo() only describes the home/shared wallpaper; an
+        // independent lock screen with a positive FLAG_LOCK id is always static.
+        true
+      }
+    } catch (error: RuntimeException) {
+      // Allow JVM stubbed android.jar tests to pass while treating real runtime failures conservatively.
+      error.message?.contains("not mocked", ignoreCase = true) == true
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
   fun clearAll(context: Context? = null) {
+    diskGeneration.incrementAndGet()
     urlMemoryCache.evictAll()
     preparedStreamCache.evictAll()
+    verifiedPassthroughCache.evictAll()
+    IoBufferPool.clear()
     appliedByFlag.clear()
+    nonMonotonicWallpaperIds.set(false)
     if (context != null) {
-      val dir = File(context.applicationContext.cacheDir, DISK_CACHE_DIR_NAME)
+      val cacheDir = context.applicationContext.cacheDir
       synchronized(diskWriteLock) {
-        dir.listFiles()?.forEach { it.delete() }
+        File(cacheDir, DISK_CACHE_DIR_NAME).listFiles()?.forEach { it.delete() }
+        File(cacheDir, PREPARED_DISK_CACHE_DIR_NAME).listFiles()?.forEach { it.delete() }
       }
     }
   }
 
-  private fun fingerprintBytes(bytes: ByteArray): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    digest.update(bytes)
-    return toHex(digest.digest())
+  internal fun clearAllInDir(cacheDir: File) {
+    diskGeneration.incrementAndGet()
+    urlMemoryCache.evictAll()
+    preparedStreamCache.evictAll()
+    verifiedPassthroughCache.evictAll()
+    IoBufferPool.clear()
+    appliedByFlag.clear()
+    nonMonotonicWallpaperIds.set(false)
+    synchronized(diskWriteLock) {
+      File(cacheDir, DISK_CACHE_DIR_NAME).listFiles()?.forEach { it.delete() }
+      File(cacheDir, PREPARED_DISK_CACHE_DIR_NAME).listFiles()?.forEach { it.delete() }
+    }
   }
 
-  private fun readUrlFromDisk(context: Context, url: String, nowMs: Long): CachedUrlEntry? {
-    val dir = File(context.applicationContext.cacheDir, DISK_CACHE_DIR_NAME)
+  private fun isEntryFresh(entry: CachedUrlEntry, nowMs: Long, nowElapsed: Long): Boolean {
+    if (entry.expiresAtEpochMs <= nowMs) return false
+    if (entry.expiresAtEpochMs - nowMs > MAX_FRESHNESS_MILLIS) return false
+    if (entry.expiresAtElapsedMs > 0L && nowElapsed > 0L && nowElapsed >= entry.expiresAtElapsedMs) {
+      return false
+    }
+    return true
+  }
+
+  private fun hasConditionalValidators(entry: CachedUrlEntry): Boolean =
+    !entry.etag.isNullOrBlank() || !entry.lastModified.isNullOrBlank()
+
+  private fun safeElapsedRealtime(): Long {
+    return try {
+      SystemClock.elapsedRealtime()
+    } catch (_: Throwable) {
+      0L
+    }
+  }
+
+  private fun fingerprintBytes(bytes: ByteArray): String {
+    val digest = sha256Local.get() ?: MessageDigest.getInstance("SHA-256")
+    digest.reset()
+    return toHex(digest.digest(bytes))
+  }
+
+  internal fun readUrlFromDiskDir(
+    cacheDir: File,
+    url: String,
+    nowMs: Long,
+    allowStaleForRevalidation: Boolean = false,
+  ): CachedUrlEntry? {
+    val dir = File(cacheDir, DISK_CACHE_DIR_NAME)
     val file = File(dir, "${sha256Hex(url)}.bin")
     if (!file.isFile) return null
     return try {
       DataInputStream(FileInputStream(file).buffered(64 * 1024)).use { input ->
         val magic = input.readInt()
-        if (magic != DISK_MAGIC) {
+        if (magic != URL_DISK_MAGIC) {
           file.delete()
           return null
         }
-        val expiresAtEpochMs = input.readLong()
-        if (expiresAtEpochMs <= nowMs) {
-          file.delete()
-          return null
-        }
-        val contentTypeLen = input.readUnsignedShort()
-        if (contentTypeLen > MAX_CONTENT_TYPE_BYTES) {
-          file.delete()
-          return null
-        }
-        val contentType = if (contentTypeLen == 0) {
-          null
-        } else {
-          val ctBytes = ByteArray(contentTypeLen)
-          input.readFully(ctBytes)
-          String(ctBytes, Charsets.UTF_8)
-        }
+        val rawExpiry = input.readLong()
+        val contentType = readBoundedUtf8(input) ?: return deleteAndNull(file)
+        val etag = readBoundedUtf8(input) ?: return deleteAndNull(file)
+        val lastModified = readBoundedUtf8(input) ?: return deleteAndNull(file)
+        val storedFp = readBoundedUtf8(input) ?: return deleteAndNull(file)
         val payloadLen = input.readInt()
         if (payloadLen <= 0 || payloadLen.toLong() > URL_DISK_CACHE_BYTES) {
-          file.delete()
-          return null
+          return deleteAndNull(file)
         }
         val payload = ByteArray(payloadLen)
         input.readFully(payload)
-        file.setLastModified(nowMs)
+        val expectedCrc = input.readLong()
+        // Reject files with unexpected trailing bytes.
+        if (input.read() != -1) {
+          return deleteAndNull(file)
+        }
+        val actualCrc = crc32Of(payload)
+        if (actualCrc != expectedCrc) {
+          return deleteAndNull(file)
+        }
+        val cleanCt = contentType.takeIf { it.isNotEmpty() }
+        val cleanEtag = etag.takeIf { it.isNotEmpty() }
+        val cleanLm = lastModified.takeIf { it.isNotEmpty() }
+        val hasValidators = cleanEtag != null || cleanLm != null
+        val clampedExpiry = if (rawExpiry > nowMs) {
+          rawExpiry.coerceAtMost(nowMs + MAX_FRESHNESS_MILLIS)
+        } else {
+          0L
+        }
+        if (clampedExpiry <= nowMs) {
+          if (!hasValidators) {
+            file.delete()
+            return null
+          }
+          if (!allowStaleForRevalidation) {
+            return null
+          }
+        }
+        touchLazily(file, nowMs)
+        val fp = storedFp.takeIf { it.isNotEmpty() } ?: bytesFingerprint(payload)
+        val elapsedNow = safeElapsedRealtime()
+        val expiresAtElapsed = if (clampedExpiry > nowMs && elapsedNow > 0L) {
+          elapsedNow + (clampedExpiry - nowMs)
+        } else {
+          0L
+        }
         CachedUrlEntry(
           bytes = payload,
-          contentType = contentType,
-          expiresAtEpochMs = expiresAtEpochMs,
+          contentType = cleanCt,
+          expiresAtEpochMs = clampedExpiry,
+          etag = cleanEtag,
+          lastModified = cleanLm,
+          contentFingerprint = fp,
+          expiresAtElapsedMs = expiresAtElapsed,
         )
       }
     } catch (_: IOException) {
-      file.delete()
       null
     }
+  }
+
+  private fun readUrlFromDisk(
+    context: Context,
+    url: String,
+    nowMs: Long,
+    allowStaleForRevalidation: Boolean,
+  ): CachedUrlEntry? = readUrlFromDiskDir(
+    context.applicationContext.cacheDir,
+    url,
+    nowMs,
+    allowStaleForRevalidation,
+  )
+
+  internal fun writeUrlToDiskSync(
+    cacheDir: File,
+    url: String,
+    entry: CachedUrlEntry,
+    expectedGeneration: Long = diskGeneration.get(),
+  ) {
+    writeUrlToDisk(cacheDir, url, entry, expectedGeneration)
   }
 
   private fun writeUrlToDisk(
     cacheDir: File,
     url: String,
-    bytes: ByteArray,
-    contentType: String?,
-    expiresAtEpochMs: Long,
+    entry: CachedUrlEntry,
+    expectedGeneration: Long,
   ) {
     synchronized(diskWriteLock) {
+      if (diskGeneration.get() != expectedGeneration) return
       val dir = File(cacheDir, DISK_CACHE_DIR_NAME)
       if (!dir.exists() && !dir.mkdirs()) return
       val keyHash = sha256Hex(url)
       val target = File(dir, "$keyHash.bin")
-      val temp = File(dir, "$keyHash.tmp")
-      val ctBytes = contentType
-        ?.takeIf { it.isNotEmpty() }
-        ?.toByteArray(Charsets.UTF_8)
-        ?.takeIf { it.size <= MAX_CONTENT_TYPE_BYTES }
-        ?: ByteArray(0)
+      val temp = File(dir, "$keyHash.${System.nanoTime()}.tmp")
+      val ctBytes = boundedUtf8Bytes(entry.contentType)
+      val etagBytes = boundedUtf8Bytes(entry.etag)
+      val lmBytes = boundedUtf8Bytes(entry.lastModified)
+      val fpBytes = boundedUtf8Bytes(entry.contentFingerprint)
       try {
         DataOutputStream(FileOutputStream(temp).buffered(64 * 1024)).use { out ->
-          out.writeInt(DISK_MAGIC)
-          out.writeLong(expiresAtEpochMs)
-          out.writeShort(ctBytes.size)
-          if (ctBytes.isNotEmpty()) {
-            out.write(ctBytes)
-          }
-          out.writeInt(bytes.size)
-          out.write(bytes)
+          out.writeInt(URL_DISK_MAGIC)
+          out.writeLong(entry.expiresAtEpochMs)
+          writeBoundedUtf8(out, ctBytes)
+          writeBoundedUtf8(out, etagBytes)
+          writeBoundedUtf8(out, lmBytes)
+          writeBoundedUtf8(out, fpBytes)
+          out.writeInt(entry.bytes.size)
+          out.write(entry.bytes)
+          out.writeLong(crc32Of(entry.bytes))
         }
-        if (target.exists()) {
-          target.delete()
+        if (diskGeneration.get() != expectedGeneration) {
+          temp.delete()
+          return
         }
+        // POSIX rename(2) atomically replaces target without leaving a missing-file window.
         if (!temp.renameTo(target)) {
           temp.delete()
           return
         }
-        trimDiskCacheLocked(dir)
+        trimDiskCacheLocked(dir, URL_DISK_CACHE_BYTES, URL_DISK_CACHE_TRIM_TARGET_BYTES)
       } catch (_: IOException) {
         temp.delete()
       }
     }
   }
 
-  private fun trimDiskCacheLocked(dir: File) {
+  internal fun readPreparedStreamFromDiskDir(cacheDir: File, key: String, nowMs: Long = System.currentTimeMillis()): ByteArray? {
+    val dir = File(cacheDir, PREPARED_DISK_CACHE_DIR_NAME)
+    val file = File(dir, "${sha256Hex(key)}.bin")
+    if (!file.isFile) return null
+    return try {
+      DataInputStream(FileInputStream(file).buffered(64 * 1024)).use { input ->
+        val magic = input.readInt()
+        if (magic != PREPARED_DISK_MAGIC) {
+          file.delete()
+          return null
+        }
+        val payloadLen = input.readInt()
+        if (payloadLen <= 0 || payloadLen.toLong() > PREPARED_DISK_CACHE_BYTES) {
+          file.delete()
+          return null
+        }
+        val payload = ByteArray(payloadLen)
+        input.readFully(payload)
+        val expectedCrc = input.readLong()
+        if (input.read() != -1 || crc32Of(payload) != expectedCrc) {
+          file.delete()
+          return null
+        }
+        touchLazily(file, nowMs)
+        payload
+      }
+    } catch (_: IOException) {
+      null
+    }
+  }
+
+  private fun readPreparedStreamFromDisk(context: Context, key: String): ByteArray? =
+    readPreparedStreamFromDiskDir(context.applicationContext.cacheDir, key)
+
+  internal fun writePreparedStreamToDiskSync(
+    cacheDir: File,
+    key: String,
+    bytes: ByteArray,
+    expectedGeneration: Long = diskGeneration.get(),
+  ) {
+    writePreparedStreamToDisk(cacheDir, key, bytes, expectedGeneration)
+  }
+
+  private fun writePreparedStreamToDisk(
+    cacheDir: File,
+    key: String,
+    bytes: ByteArray,
+    expectedGeneration: Long,
+  ) {
+    synchronized(diskWriteLock) {
+      if (diskGeneration.get() != expectedGeneration) return
+      val dir = File(cacheDir, PREPARED_DISK_CACHE_DIR_NAME)
+      if (!dir.exists() && !dir.mkdirs()) return
+      val keyHash = sha256Hex(key)
+      val target = File(dir, "$keyHash.bin")
+      val temp = File(dir, "$keyHash.${System.nanoTime()}.tmp")
+      try {
+        DataOutputStream(FileOutputStream(temp).buffered(64 * 1024)).use { out ->
+          out.writeInt(PREPARED_DISK_MAGIC)
+          out.writeInt(bytes.size)
+          out.write(bytes)
+          out.writeLong(crc32Of(bytes))
+        }
+        if (diskGeneration.get() != expectedGeneration) {
+          temp.delete()
+          return
+        }
+        if (!temp.renameTo(target)) {
+          temp.delete()
+          return
+        }
+        trimDiskCacheLocked(dir, PREPARED_DISK_CACHE_BYTES, PREPARED_DISK_CACHE_TRIM_TARGET_BYTES)
+      } catch (_: IOException) {
+        temp.delete()
+      }
+    }
+  }
+
+  private fun touchLazily(file: File, nowMs: Long) {
+    val lastMod = file.lastModified()
+    if (lastMod <= 0L || nowMs - lastMod > LAZY_TOUCH_INTERVAL_MS) {
+      file.setLastModified(nowMs)
+    }
+  }
+
+  private fun boundedUtf8Bytes(value: String?): ByteArray {
+    if (value.isNullOrEmpty()) return ByteArray(0)
+    val bytes = value.toByteArray(Charsets.UTF_8)
+    return if (bytes.size <= MAX_HEADER_FIELD_BYTES) bytes else ByteArray(0)
+  }
+
+  private fun writeBoundedUtf8(out: DataOutputStream, bytes: ByteArray) {
+    out.writeShort(bytes.size)
+    if (bytes.isNotEmpty()) {
+      out.write(bytes)
+    }
+  }
+
+  private fun readBoundedUtf8(input: DataInputStream): String? {
+    val len = input.readUnsignedShort()
+    if (len > MAX_HEADER_FIELD_BYTES) return null
+    if (len == 0) return ""
+    val bytes = ByteArray(len)
+    input.readFully(bytes)
+    return String(bytes, Charsets.UTF_8)
+  }
+
+  private fun deleteAndNull(file: File): CachedUrlEntry? {
+    file.delete()
+    return null
+  }
+
+  private fun crc32Of(bytes: ByteArray): Long {
+    val crc = CRC32()
+    crc.update(bytes)
+    return crc.value
+  }
+
+  private fun trimDiskCacheLocked(dir: File, maxBytes: Long, trimTargetBytes: Long) {
     val files = dir.listFiles { file -> file.isFile && file.name.endsWith(".bin") } ?: return
     var totalBytes = 0L
     for (file in files) {
       totalBytes += file.length()
     }
-    if (totalBytes <= URL_DISK_CACHE_BYTES) return
+    if (totalBytes <= maxBytes) return
 
     files.sortBy { it.lastModified() }
     for (file in files) {
-      if (totalBytes <= URL_DISK_CACHE_TRIM_TARGET_BYTES) break
+      if (totalBytes <= trimTargetBytes) break
       val size = file.length()
       if (file.delete()) {
         totalBytes -= size
@@ -474,8 +1083,9 @@ internal object WallpaperFastCache {
   }
 
   private fun sha256Hex(value: String): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
-    return toHex(digest)
+    val digest = sha256Local.get() ?: MessageDigest.getInstance("SHA-256")
+    digest.reset()
+    return toHex(digest.digest(value.toByteArray(Charsets.UTF_8)))
   }
 
   private fun toHex(bytes: ByteArray): String {

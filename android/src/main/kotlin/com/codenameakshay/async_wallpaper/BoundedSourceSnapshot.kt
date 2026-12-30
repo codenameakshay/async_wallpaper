@@ -17,20 +17,24 @@ internal object BoundedSourceSnapshot {
       snapshot = file
       openSource().use { input ->
         file.outputStream().use { output ->
-          val buffer = ByteArray(BUFFER_SIZE)
-          var total = 0L
-          while (true) {
-            val count = input.read(buffer)
-            if (count < 0) break
-            if (count == 0) continue
-            if (count.toLong() > maxBytes - total) {
-              throw WallpaperSourceException(
-                WallpaperSourceLoader.ERROR_IMAGE_TOO_LARGE,
-                "The encoded image exceeds the configured size limit.",
-              )
+          val buffer = IoBufferPool.acquire()
+          try {
+            var total = 0L
+            while (true) {
+              val count = input.read(buffer)
+              if (count < 0) break
+              if (count == 0) continue
+              if (count.toLong() > maxBytes - total) {
+                throw WallpaperSourceException(
+                  WallpaperSourceLoader.ERROR_IMAGE_TOO_LARGE,
+                  "The encoded image exceeds the configured size limit.",
+                )
+              }
+              output.write(buffer, 0, count)
+              total += count.toLong()
             }
-            output.write(buffer, 0, count)
-            total += count.toLong()
+          } finally {
+            IoBufferPool.release(buffer)
           }
         }
       }
@@ -40,6 +44,4 @@ internal object BoundedSourceSnapshot {
       throw error
     }
   }
-
-  private const val BUFFER_SIZE = 128 * 1024
 }

@@ -136,7 +136,11 @@ internal object WallpaperRotationScheduler {
   }
 
   /** Enqueues receiver work with enough identity to discard it after a config replacement. */
-  fun enqueueReconciliation(context: Context, reason: String, expectedGeneration: Long? = null) {
+  fun enqueueReconciliation(
+    context: Context,
+    reason: String,
+    expectedGeneration: Long? = null,
+  ): Operation {
     require(reason == REASON_BOOT || reason == REASON_CLOCK_CHANGE || reason == REASON_TIME_OF_DAY)
     val generation = expectedGeneration ?: WallpaperRotationStore(context).getGeneration()
     val request = OneTimeWorkRequestBuilder<WallpaperRotationWorker>()
@@ -147,7 +151,7 @@ internal object WallpaperRotationScheduler {
           .build(),
       )
       .build()
-    WorkManager.getInstance(context).enqueueUniqueWork(
+    return WorkManager.getInstance(context).enqueueUniqueWork(
       "$RECONCILIATION_WORK_PREFIX${reason}_$generation",
       ExistingWorkPolicy.REPLACE,
       request,

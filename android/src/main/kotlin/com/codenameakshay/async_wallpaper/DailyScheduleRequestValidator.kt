@@ -11,17 +11,21 @@ internal object DailyScheduleRequestValidator {
     val entries = request.entries
       ?.takeIf { it.size in DailyScheduleStore.MIN_ENTRIES..MAX_ENTRIES }
       ?: return null
-    val validated = entries.map { entry ->
-      val minute = entry?.minuteOfDay
+    val seenMinutes = BooleanArray(DailyScheduleMath.MINUTES_PER_DAY)
+    val validated = ArrayList<ValidatedDailyEntry>(entries.size)
+    for (i in 0 until entries.size) {
+      val entry = entries[i] ?: return null
+      val minute = entry.minuteOfDay
         ?.takeIf { it in 0L until DailyScheduleMath.MINUTES_PER_DAY.toLong() }
         ?.toInt()
         ?: return null
+      if (seenMinutes[minute]) return null
+      seenMinutes[minute] = true
       val source = entry.source
         ?.takeIf { !it.source.isNullOrBlank() && it.sourceType != null }
         ?: return null
-      ValidatedDailyEntry(minute, source)
+      validated.add(ValidatedDailyEntry(minute, source))
     }
-    if (validated.map { it.minuteOfDay }.toSet().size != validated.size) return null
     return validated
   }
 }

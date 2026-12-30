@@ -4,24 +4,22 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import java.util.concurrent.TimeUnit
 
 internal class WallpaperBootReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent?) {
     val action = intent?.action ?: return
     val refreshDaily = DailyScheduleRunner.isRefreshAction(action)
-    val rotationReason = when {
-      action == Intent.ACTION_BOOT_COMPLETED -> WallpaperRotationScheduler.REASON_BOOT
-      WallpaperRotationScheduleMath.isClockChangeAction(action) ->
-        WallpaperRotationScheduler.REASON_CLOCK_CHANGE
-      else -> null
-    }
+    val rotationReason = rotationReasonForAction(action)
     if (!refreshDaily && rotationReason == null) return
+    val forceDailyApply = !WallpaperRotationScheduleMath.isClockChangeAction(action)
 
     val appContext = context.applicationContext
     DailyScheduleRunner.dispatchReceiverWork(
       receiver = this,
       context = appContext,
       runDailyRefresh = refreshDaily,
+      forceDailyApply = forceDailyApply,
       beforeDailyRefresh = rotationReason?.let { reason ->
         {
           runCatching {
@@ -31,7 +29,7 @@ internal class WallpaperBootReceiver : BroadcastReceiver() {
                 appContext,
                 reason,
                 rotationStore.getGeneration(),
-              )
+              ).result.get(ENQUEUE_WAIT_SECONDS, TimeUnit.SECONDS)
             }
           }.onFailure { Log.e(TAG, "Unable to reconcile wallpaper rotation on $action", it) }
         }
@@ -39,7 +37,17 @@ internal class WallpaperBootReceiver : BroadcastReceiver() {
     )
   }
 
-  private companion object {
+  internal companion object {
     private const val TAG = "WallpaperBootReceiver"
+    private const val ENQUEUE_WAIT_SECONDS = 4L
+
+    /** Maps a system broadcast action to its rotation reconciliation reason, or null if unrelated. */
+    fun rotationReasonForAction(action: String?): String? = when {
+      action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED ->
+        WallpaperRotationScheduler.REASON_BOOT
+      WallpaperRotationScheduleMath.isClockChangeAction(action) ->
+        WallpaperRotationScheduler.REASON_CLOCK_CHANGE
+      else -> null
+    }
   }
 }

@@ -44,7 +44,235 @@ final class DownloadTransportTests: XCTestCase {
       XCTAssertNil(WallpaperDownloadImage.prepareForPhotos(at: url))
       XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
     }
+
+    func testTruncatedPngAndJpegAreRejectedByValidation() throws {
+      let pngUrl = FileManager.default.temporaryDirectory
+        .appendingPathComponent("async-wallpaper-\(UUID().uuidString).download")
+      let jpegUrl = FileManager.default.temporaryDirectory
+        .appendingPathComponent("async-wallpaper-\(UUID().uuidString).download")
+      defer {
+        try? FileManager.default.removeItem(at: pngUrl)
+        try? FileManager.default.removeItem(at: jpegUrl)
+      }
+
+      let onePixelPng = Data(
+        base64Encoded:
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOwD9wKAAIYAUbd/mmIAAAAAElFTkSuQmCC"
+      )!
+      // Strip IEND trailer from PNG.
+      try onePixelPng.prefix(onePixelPng.count - 12).write(to: pngUrl)
+      XCTAssertNil(WallpaperDownloadImage.prepareForPhotos(at: pngUrl))
+      XCTAssertTrue(FileManager.default.fileExists(atPath: pngUrl.path))
+
+      // Truncated JPEG missing EOI (FF D9).
+      let truncatedJpeg = Data([
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x7F,
+      ])
+      try truncatedJpeg.write(to: jpegUrl)
+      XCTAssertNil(WallpaperDownloadImage.prepareForPhotos(at: jpegUrl))
+      XCTAssertTrue(FileManager.default.fileExists(atPath: jpegUrl.path))
+    }
+
+    func testPrepareForPhotosIsIdempotentWhenExtensionAlreadyMatches() throws {
+      let pngUrl = FileManager.default.temporaryDirectory
+        .appendingPathComponent("async-wallpaper-\(UUID().uuidString).png")
+      defer { try? FileManager.default.removeItem(at: pngUrl) }
+
+      let onePixelPng = Data(
+        base64Encoded:
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOwD9wKAAIYAUbd/mmIAAAAAElFTkSuQmCC"
+      )!
+      try onePixelPng.write(to: pngUrl)
+
+      XCTAssertEqual(WallpaperDownloadImage.prepareForPhotos(at: pngUrl), pngUrl)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: pngUrl.path))
+    }
+
+    func testPrepareForPhotosTranscodesBmpToPng() throws {
+      let bmpUrl = FileManager.default.temporaryDirectory
+        .appendingPathComponent("async-wallpaper-\(UUID().uuidString).download")
+      var convertedUrl: URL?
+      defer {
+        try? FileManager.default.removeItem(at: bmpUrl)
+        if let convertedUrl { try? FileManager.default.removeItem(at: convertedUrl) }
+      }
+
+      // Minimal valid 1x1 24-bit BMP (58 bytes).
+      let onePixelBmp = Data([
+        0x42, 0x4D, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+        0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x13, 0x0B, 0x00, 0x00,
+        0x13, 0x0B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00,
+        0x00, 0x00,
+      ])
+      try onePixelBmp.write(to: bmpUrl)
+
+      convertedUrl = WallpaperDownloadImage.prepareForPhotos(at: bmpUrl)
+      XCTAssertNotNil(convertedUrl)
+      XCTAssertEqual(convertedUrl?.pathExtension, "png")
+      XCTAssertEqual(
+        convertedUrl.flatMap { WallpaperDownloadImage.typeIdentifier(at: $0) },
+        "public.png"
+      )
+      XCTAssertFalse(FileManager.default.fileExists(atPath: bmpUrl.path))
+    }
   #endif
+
+  func testNormalizeHttpsUrlHandlesFragmentsIdnUnicodeAndRejectsInvalidPorts() {
+    XCTAssertEqual(
+      WallpaperDownloadTransport.normalizeHttpsUrl(from: "https://example.com/a.jpg#🚀")?.absoluteString,
+      "https://example.com/a.jpg"
+    )
+    XCTAssertEqual(
+      WallpaperDownloadTransport.normalizeHttpsUrl(from: "https://bücher.example/a.jpg")?.absoluteString,
+      "https://xn--bcher-kva.example/a.jpg"
+    )
+    XCTAssertEqual(
+      WallpaperDownloadTransport.normalizeHttpsUrl(from: "https://i❤.ws/favicon.ico#frag")?.absoluteString,
+      "https://xn--i-7iq.ws/favicon.ico"
+    )
+    XCTAssertEqual(
+      WallpaperDownloadTransport.normalizeHttpsUrl(from: "https://example.com/é.jpg?x=[1]")?.absoluteString,
+      "https://example.com/%C3%A9.jpg?x=%5B1%5D"
+    )
+    XCTAssertEqual(
+      WallpaperDownloadTransport.normalizeHttpsUrl(from: "https://[2001:db8::1]:8443/a.jpg")?.absoluteString,
+      "https://[2001:db8::1]:8443/a.jpg"
+    )
+
+    for invalid in [
+      "http://example.com/a.jpg",
+      "https://example.com:0/a.jpg",
+      "https://example.com:65536/a.jpg",
+      "https://example.com:/a.jpg",
+      "https://example.com:000001/a.jpg",
+      "https://@example.com/a.jpg",
+      "https://user:pass@example.com/a.jpg",
+      "https://example.com/a b.jpg",
+    ] {
+      XCTAssertNil(WallpaperDownloadTransport.normalizeHttpsUrl(from: invalid), invalid)
+    }
+
+    XCTAssertFalse(
+      WallpaperDownloadTransport.isAllowedRedirect(to: URL(string: "https://example.com:0/a.jpg"))
+    )
+    XCTAssertFalse(
+      WallpaperDownloadTransport.isAllowedRedirect(to: URL(string: "https://example.com:/a.jpg"))
+    )
+  }
+
+  func testRejectsNonImageContentTypeBeforeCreatingTemporaryFile() throws {
+    for contentType in ["text/html; charset=utf-8", "application/json", "image/svg+xml"] {
+      StubURLProtocol.handler = { request in
+        let response = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil,
+          headerFields: ["Content-Type": contentType]
+        )!
+        return (response, Data("<html>not an image</html>".utf8))
+      }
+
+      let filesBefore = temporaryDownloadFiles()
+      let result = waitForDownload()
+
+      XCTAssertThrowsError(try result.get(), contentType) { error in
+        XCTAssertEqual(error as? WallpaperDownloadTransportError, .invalidContentType)
+      }
+      XCTAssertEqual(temporaryDownloadFiles(), filesBefore)
+    }
+  }
+
+  func testRejectsUnrecognizedMagicBytesInLargeMislabeledBody() throws {
+    StubURLProtocol.handler = { request in
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "image/jpeg"]
+      )!
+      return (response, Data("<html>this is definitely not a jpeg</html>".utf8))
+    }
+
+    let filesBefore = temporaryDownloadFiles()
+    let result = waitForDownload()
+
+    XCTAssertThrowsError(try result.get()) { error in
+      XCTAssertEqual(error as? WallpaperDownloadTransportError, .invalidImage)
+    }
+    XCTAssertEqual(temporaryDownloadFiles(), filesBefore)
+  }
+
+  func testRetriesOnceOnTransientConnectionLostBeforeResponseAndSendsAcceptHeader() throws {
+    let onePixelPng = Data(
+      base64Encoded:
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOwD9wKAAIYAUbd/mmIAAAAAElFTkSuQmCC"
+    )!
+    var attempts = 0
+    var observedAccept: String?
+    StubURLProtocol.errorBeforeResponseOnce = URLError(.networkConnectionLost)
+    StubURLProtocol.handler = { request in
+      attempts += 1
+      observedAccept = request.value(forHTTPHeaderField: "Accept")
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "image/png"]
+      )!
+      return (response, onePixelPng)
+    }
+    defer { StubURLProtocol.errorBeforeResponseOnce = nil }
+
+    let fileUrl = try waitForDownload().get()
+    defer { try? FileManager.default.removeItem(at: fileUrl) }
+
+    XCTAssertEqual(attempts, 1)
+    XCTAssertEqual(try Data(contentsOf: fileUrl), onePixelPng)
+    XCTAssertTrue(observedAccept?.contains("image/jpeg") == true)
+  }
+
+  func testRejectsExcessiveRedirectsBeyondMaximumHops() throws {
+    var hops = 0
+    StubURLProtocol.redirectHandler = { request in
+      hops += 1
+      let nextUrl = URL(string: "https://example.test/hop-\(hops).jpg")!
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 302, httpVersion: nil,
+        headerFields: ["Location": nextUrl.absoluteString]
+      )!
+      return (response, URLRequest(url: nextUrl))
+    }
+    defer { StubURLProtocol.redirectHandler = nil }
+
+    let result = waitForDownload()
+
+    XCTAssertThrowsError(try result.get()) { error in
+      XCTAssertEqual(error as? WallpaperDownloadTransportError, .tooManyRedirects)
+    }
+    XCTAssertEqual(hops, WallpaperDownloadTransport.maximumRedirects + 1)
+  }
+
+  func testSweepOrphanedTemporaryFilesRemovesOnlyStalePluginFiles() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+    let stalePlugin = tempDir.appendingPathComponent("async-wallpaper-stale-\(UUID().uuidString).download")
+    let freshPlugin = tempDir.appendingPathComponent("async-wallpaper-fresh-\(UUID().uuidString).download")
+    let staleOther = tempDir.appendingPathComponent("other-stale-\(UUID().uuidString).tmp")
+    defer {
+      try? FileManager.default.removeItem(at: stalePlugin)
+      try? FileManager.default.removeItem(at: freshPlugin)
+      try? FileManager.default.removeItem(at: staleOther)
+    }
+
+    try Data([1, 2, 3]).write(to: stalePlugin)
+    try Data([1, 2, 3]).write(to: freshPlugin)
+    try Data([1, 2, 3]).write(to: staleOther)
+
+    let twoHoursAgo = Date().addingTimeInterval(-7200)
+    try FileManager.default.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: stalePlugin.path)
+    try FileManager.default.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: staleOther.path)
+
+    WallpaperDownloadTransport.sweepOrphanedTemporaryFiles(maxAgeSeconds: 3600)
+
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stalePlugin.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: freshPlugin.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: staleOther.path))
+  }
 
   func testFileWriterRetriesPartialWrites() throws {
     let expected = Data([1, 2, 3, 4, 5])
@@ -327,11 +555,22 @@ final class StubURLProtocol: URLProtocol {
   static var handler: ((URLRequest) -> (HTTPURLResponse, Data))?
   static var dataChunks: [Data]?
   static var errorAfterBody: Error?
+  static var errorBeforeResponseOnce: Error?
+  static var redirectHandler: ((URLRequest) -> (HTTPURLResponse, URLRequest))?
 
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
   override func startLoading() {
+    if let transient = Self.errorBeforeResponseOnce {
+      Self.errorBeforeResponseOnce = nil
+      client?.urlProtocol(self, didFailWithError: transient)
+      return
+    }
+    if let (redirectResponse, nextRequest) = Self.redirectHandler?(request) {
+      client?.urlProtocol(self, wasRedirectedTo: nextRequest, redirectResponse: redirectResponse)
+      return
+    }
     guard let (response, data) = Self.handler?(request) else {
       client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
       return
@@ -430,6 +669,30 @@ XCTMain([
     (
       "testStreamsSuccessfulHttpsBodyIntoTemporaryFile",
       DownloadTransportTests.testStreamsSuccessfulHttpsBodyIntoTemporaryFile
+    ),
+    (
+      "testNormalizeHttpsUrlHandlesFragmentsIdnUnicodeAndRejectsInvalidPorts",
+      DownloadTransportTests.testNormalizeHttpsUrlHandlesFragmentsIdnUnicodeAndRejectsInvalidPorts
+    ),
+    (
+      "testRejectsNonImageContentTypeBeforeCreatingTemporaryFile",
+      DownloadTransportTests.testRejectsNonImageContentTypeBeforeCreatingTemporaryFile
+    ),
+    (
+      "testRejectsUnrecognizedMagicBytesInLargeMislabeledBody",
+      DownloadTransportTests.testRejectsUnrecognizedMagicBytesInLargeMislabeledBody
+    ),
+    (
+      "testRetriesOnceOnTransientConnectionLostBeforeResponseAndSendsAcceptHeader",
+      DownloadTransportTests.testRetriesOnceOnTransientConnectionLostBeforeResponseAndSendsAcceptHeader
+    ),
+    (
+      "testRejectsExcessiveRedirectsBeyondMaximumHops",
+      DownloadTransportTests.testRejectsExcessiveRedirectsBeyondMaximumHops
+    ),
+    (
+      "testSweepOrphanedTemporaryFilesRemovesOnlyStalePluginFiles",
+      DownloadTransportTests.testSweepOrphanedTemporaryFilesRemovesOnlyStalePluginFiles
     ),
   ])
 ])

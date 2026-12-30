@@ -92,7 +92,7 @@ internal object HttpsSourceUrlParser {
 
   private const val HTTPS_SCHEME = "https"
   private const val NO_PORT = -1
-  private const val MIN_PORT = 0
+  private const val MIN_PORT = 1
   private const val MAX_PORT = 65_535
   private val AUTHORITY_TERMINATORS = charArrayOf('/', '?', '#')
   private val PORT_SUFFIX = Regex(":[0-9]+")

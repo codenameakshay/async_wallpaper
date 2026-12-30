@@ -51,10 +51,10 @@ internal object DailyScheduleRunner {
 
   fun isRefreshAction(action: String?): Boolean = action in refreshActions
 
-  /** Caches every source, applies the current entry, then stops rotation and arms the alarm. */
-  fun start(context: Context, request: DailyScheduleRequestData): Boolean = WallpaperRotationCoordinator.withLock {
+  /** Caches every source outside the coordinator lock, applies the current entry, then stops rotation and arms the alarm. */
+  fun start(context: Context, request: DailyScheduleRequestData): Boolean {
     val appContext = context.applicationContext
-    val entries = DailyScheduleRequestValidator.validate(request) ?: return@withLock false
+    val entries = DailyScheduleRequestValidator.validate(request) ?: return false
     val store = DailyScheduleStore(appContext)
     val engine = WallpaperRotationEngine(appContext, WallpaperRotationStore(appContext))
     val cacheRoot = File(appContext.filesDir, CACHE_DIR_NAME)
@@ -67,28 +67,41 @@ internal object DailyScheduleRunner {
       )
     }
     if (prepared == null) {
-      store.setLastError("Unable to cache every daily schedule wallpaper.")
-      return@withLock false
-    }
-    val target = engine.targetToStored(request.target)
-    val schedule = StoredDailySchedule(
-      entries.mapIndexed { index, entry -> DailyScheduleEntry(entry.minuteOfDay, prepared.paths[index]) },
-      target,
-    )
-    val owner = DailyScheduleMath.ownerIndexAt(schedule.minutes, System.currentTimeMillis(), TimeZone.getDefault())
-    if (!engine.applyPathToWallpaper(schedule.entries[owner].path, target)) {
-      prepared.directory.deleteRecursively()
-      if (restoreDailyScheduleWallpaper(store) { applyCurrent(appContext, force = true).outcome in successfulRestoreOutcomes }) {
-        store.setLastError("Unable to apply the current daily schedule wallpaper.")
+      WallpaperRotationCoordinator.withLock {
+        store.setLastError("Unable to cache every daily schedule wallpaper.")
       }
-      return@withLock false
+      return false
     }
-    if (!commitDailyScheduleGeneration(cacheRoot, prepared, store, schedule, owner,
-        stopRotation = { WallpaperRotationRunner.stop(appContext) },
-        reconcileCurrent = { applyCurrent(appContext).outcome in successfulApplyOutcomes },
-        restoreCurrent = { applyCurrent(appContext, force = true).outcome in successfulRestoreOutcomes },
-      )) return@withLock false
-    true
+    RotationStagingLeases.acquire(prepared.directory)
+    try {
+      return WallpaperRotationCoordinator.withLock {
+        val target = WallpaperFileApplier.targetToStored(request.target)
+        val schedule = StoredDailySchedule(
+          entries.mapIndexed { index, entry -> DailyScheduleEntry(entry.minuteOfDay, prepared.paths[index]) },
+          target,
+        )
+        val owner = DailyScheduleMath.ownerIndexAt(schedule.minutes, System.currentTimeMillis(), TimeZone.getDefault())
+        if (!WallpaperFileApplier.applyPath(appContext, schedule.entries[owner].path, target)) {
+          prepared.directory.deleteRecursively()
+          if (restoreDailyScheduleWallpaper(store) { applyCurrent(appContext, force = true).outcome in successfulRestoreOutcomes }) {
+            store.setLastError("Unable to apply the current daily schedule wallpaper.")
+          }
+          return@withLock false
+        }
+        commitDailyScheduleGeneration(
+          cacheRoot,
+          prepared,
+          store,
+          schedule,
+          owner,
+          stopRotation = { WallpaperRotationRunner.stop(appContext) },
+          reconcileCurrent = { applyCurrent(appContext).outcome in successfulApplyOutcomes },
+          restoreCurrent = { applyCurrent(appContext, force = true).outcome in successfulRestoreOutcomes },
+        )
+      }
+    } finally {
+      RotationStagingLeases.release(prepared.directory)
+    }
   }
 
   fun stop(context: Context): Boolean = WallpaperRotationCoordinator.withLock {
@@ -137,16 +150,18 @@ internal object DailyScheduleRunner {
     val store = DailyScheduleStore(appContext)
     val nowMs = System.currentTimeMillis()
     val timeZone = TimeZone.getDefault()
+    var pendingNextSwitchMs: Long? = null
     applyDailyScheduleCurrent(
       store,
       nowMs = nowMs,
       timeZone = timeZone,
       force = force,
-      arm = { schedule, sampledNow, sampledZone -> arm(appContext, store, schedule, sampledNow, sampledZone) },
-      cancelAlarm = { alarmManager(appContext)?.cancel(alarmIntent(appContext)) },
-      apply = { path, target ->
-        WallpaperRotationEngine(appContext, WallpaperRotationStore(appContext)).applyPathToWallpaper(path, target)
+      arm = { schedule, sampledNow, sampledZone ->
+        pendingNextSwitchMs = armAlarmOnly(appContext, schedule, sampledNow, sampledZone)
       },
+      cancelAlarm = { alarmManager(appContext)?.cancel(alarmIntent(appContext)) },
+      apply = { path, target -> WallpaperFileApplier.applyPath(appContext, path, target) },
+      pendingNextSwitchMs = { pendingNextSwitchMs },
     )
   }
 
@@ -159,7 +174,13 @@ internal object DailyScheduleRunner {
   }
 
   fun applyInBackground(receiver: BroadcastReceiver, context: Context) {
-    dispatchReceiverWork(receiver, context, runDailyRefresh = true, beforeDailyRefresh = null)
+    dispatchReceiverWork(
+      receiver = receiver,
+      context = context,
+      runDailyRefresh = true,
+      forceDailyApply = true,
+      beforeDailyRefresh = null,
+    )
   }
 
   /**
@@ -170,6 +191,7 @@ internal object DailyScheduleRunner {
     receiver: BroadcastReceiver,
     context: Context,
     runDailyRefresh: Boolean,
+    forceDailyApply: Boolean = true,
     beforeDailyRefresh: (() -> Unit)? = null,
   ) {
     val appContext = context.applicationContext
@@ -184,14 +206,14 @@ internal object DailyScheduleRunner {
           } else {
             broadcastApplyHandled(
               WallpaperRotationCoordinator.tryWithLock(APPLY_LOCK_WAIT_MS) {
-                applyCurrent(appContext, force = true).outcome
+                applyCurrent(appContext, force = forceDailyApply).outcome
               },
             )
           }
         },
         deadline = { finish -> deadlines.schedule(finish, 8L, TimeUnit.SECONDS) },
         enqueueRecovery = {
-          runCatching { DailyScheduleWorker.enqueue(appContext).result.get(6L, TimeUnit.SECONDS) }
+          runCatching { DailyScheduleWorker.enqueue(appContext).result.get(ENQUEUE_WAIT_SECONDS, TimeUnit.SECONDS) }
             .onFailure { Log.e(TAG, "Unable to enqueue daily schedule recovery", it) }
         },
         finish = { pending.finish() },
@@ -199,16 +221,20 @@ internal object DailyScheduleRunner {
     }.onFailure { Log.e(TAG, "Unable to dispatch daily schedule recovery", it) }
   }
 
-  private fun arm(context: Context, store: DailyScheduleStore, schedule: StoredDailySchedule, nowMs: Long, timeZone: TimeZone) {
+  private fun armAlarmOnly(
+    context: Context,
+    schedule: StoredDailySchedule,
+    nowMs: Long,
+    timeZone: TimeZone,
+  ): Long {
     val next = DailyScheduleMath.nextSwitchMs(schedule.minutes, nowMs, timeZone)
     val alarms = alarmManager(context)
     if (next == null) {
       alarms?.cancel(alarmIntent(context))
-      store.setNextSwitchEpochMs(0L)
-      return
+      return 0L
     }
     alarms?.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, next, alarmIntent(context))
-    store.setNextSwitchEpochMs(next)
+    return next
   }
 
   private fun alarmIntent(context: Context): PendingIntent = PendingIntent.getBroadcast(
@@ -271,7 +297,7 @@ internal fun stopDailySchedule(
   cancelAlarm: () -> Unit,
   deleteCache: () -> Boolean,
 ): Boolean {
-  var stopped = false
+  var stopped: Boolean
   try {
     cancelAlarm()
   } finally {
@@ -300,6 +326,7 @@ internal fun applyDailyScheduleCurrent(
   arm: (StoredDailySchedule, Long, TimeZone) -> Unit,
   cancelAlarm: () -> Unit,
   apply: (String, Int) -> Boolean,
+  pendingNextSwitchMs: (() -> Long?)? = null,
 ): DailyScheduleApplyResultData {
   val schedule = store.getSchedule()
   if (schedule == null) {
@@ -311,25 +338,34 @@ internal fun applyDailyScheduleCurrent(
     }
     return DailyScheduleApplyResultData(outcome = DailyScheduleApplyOutcomeData.NOT_RUNNING)
   }
-  if (force) store.clearLastAppliedIndex()
   val owner = DailyScheduleMath.ownerIndexAt(schedule.minutes, nowMs, timeZone)
   fun result(outcome: DailyScheduleApplyOutcomeData) =
     DailyScheduleApplyResultData(outcome = outcome, entryIndex = owner.toLong())
-  if (hasMissingCacheFile(schedule.entries)) {
+  if (hasMissingCacheFile(schedule)) {
     cancelAlarm()
-    store.setNextSwitchEpochMs(0L)
-    store.setLastError(MISSING_CACHE_ERROR)
+    store.recordApplyFailure(MISSING_CACHE_ERROR, nextSwitchEpochMs = 0L, clearLastApplied = force)
     return result(DailyScheduleApplyOutcomeData.FAILED)
   }
   arm(schedule, nowMs, timeZone)
+  val nextSwitchMs = pendingNextSwitchMs?.invoke()
   if (!force && owner == store.getLastAppliedIndex(schedule.entries.size)) {
+    if (nextSwitchMs != null) {
+      store.setNextSwitchEpochMs(nextSwitchMs)
+    }
     return result(DailyScheduleApplyOutcomeData.ALREADY_CURRENT)
   }
   if (!apply(schedule.entries[owner].path, schedule.target)) {
-    store.setLastError("Unable to apply the daily schedule wallpaper.")
+    store.recordApplyFailure(
+      "Unable to apply the daily schedule wallpaper.",
+      nextSwitchEpochMs = nextSwitchMs,
+      clearLastApplied = force,
+    )
     return result(DailyScheduleApplyOutcomeData.FAILED)
   }
-  if (!store.recordApplied(owner)) {
+  if (!store.recordApplied(owner, nextSwitchEpochMs = nextSwitchMs)) {
+    if (force) {
+      store.clearLastAppliedIndex()
+    }
     store.setLastError("Unable to save the applied daily schedule entry. Try again.")
     return result(DailyScheduleApplyOutcomeData.FAILED)
   }
@@ -345,7 +381,7 @@ internal fun dailyScheduleStatus(
   val schedule = store.getSchedule()
   val error = when {
     schedule == null && store.isRunning() -> INVALID_SCHEDULE_ERROR
-    schedule != null && hasMissingCacheFile(schedule.entries) -> MISSING_CACHE_ERROR
+    schedule != null && hasMissingCacheFile(schedule) -> MISSING_CACHE_ERROR
     else -> null
   }
   val mode = when {
@@ -373,16 +409,13 @@ private data class CachedDirPresence(
 @Volatile
 private var cachedDirPresence: CachedDirPresence? = null
 
-private fun hasMissingCacheFile(entries: List<DailyScheduleEntry>): Boolean {
+private fun hasMissingCacheFile(schedule: StoredDailySchedule): Boolean {
+  val entries = schedule.entries
   if (entries.isEmpty()) return false
-  if (entries.size <= 3) {
-    return entries.any { !File(it.path).isFile }
-  }
-  val firstParent = File(entries[0].path).parentFile
-  if (firstParent != null) {
-    val parentPath = firstParent.path
-    // Fast path: if this exact cached schedule list already verified all files present in this
-    // directory and the directory's nanosecond st_mtim has not changed, no entry was deleted/renamed.
+  val parentPath = schedule.sharedParentPath
+  if (parentPath != null) {
+    // Fast path: if this exact cached schedule list already verified all files present and non-empty
+    // in this directory and the directory's nanosecond st_mtim has not changed, skip full scan.
     val cached = cachedDirPresence
     if (cached != null && cached.entriesRef === entries && cached.dirPath == parentPath) {
       val stat = statDirectoryMtime(parentPath)
@@ -390,30 +423,29 @@ private fun hasMissingCacheFile(entries: List<DailyScheduleEntry>): Boolean {
         return false
       }
     }
-    var allSameParent = true
-    for (i in 1 until entries.size) {
-      if (File(entries[i].path).parent != parentPath) {
-        allSameParent = false
-        break
-      }
+    val parentDir = File(parentPath)
+    val preStat = statDirectoryMtime(parentPath)
+    val listing = parentDir.list() ?: return true
+    val names = HashSet<String>(listing.size * 2)
+    for (name in listing) {
+      names.add(name)
     }
-    if (allSameParent) {
-      val preStat = statDirectoryMtime(parentPath)
-      val listing = firstParent.list() ?: return true
-      val names = HashSet<String>(listing.size * 2)
-      for (name in listing) {
-        names.add(name)
-      }
-      for (i in 0 until entries.size) {
-        if (File(entries[i].path).name !in names) return true
-      }
-      if (preStat != null) {
-        cachedDirPresence = CachedDirPresence(parentPath, entries, preStat.first, preStat.second)
-      }
-      return false
+    val expectedNames = schedule.entryFileNames
+    for (i in 0 until expectedNames.size) {
+      val name = expectedNames[i]
+      if (name !in names) return true
+      val file = File(entries[i].path)
+      if (!file.isFile || file.length() <= 0L) return true
     }
+    if (preStat != null) {
+      cachedDirPresence = CachedDirPresence(parentPath, entries, preStat.first, preStat.second)
+    }
+    return false
   }
-  return entries.any { !File(it.path).isFile }
+  return entries.any { entry ->
+    val file = File(entry.path)
+    !file.isFile || file.length() <= 0L
+  }
 }
 
 private fun statDirectoryMtime(path: String): Pair<Long, Long>? {
@@ -479,6 +511,7 @@ internal fun broadcastApplyHandled(outcome: DailyScheduleApplyOutcomeData?): Boo
     outcome == DailyScheduleApplyOutcomeData.ALREADY_CURRENT ||
     outcome == DailyScheduleApplyOutcomeData.NOT_RUNNING
 
-private const val APPLY_LOCK_WAIT_MS = 3_000L
-private const val MISSING_CACHE_ERROR = "A cached daily schedule wallpaper is missing. Start the schedule again."
-private const val INVALID_SCHEDULE_ERROR = "The saved daily schedule is invalid. Start the schedule again."
+private const val APPLY_LOCK_WAIT_MS = 2_000L
+private const val ENQUEUE_WAIT_SECONDS = 4L
+internal const val MISSING_CACHE_ERROR = "A cached daily schedule wallpaper is missing. Start the schedule again."
+internal const val INVALID_SCHEDULE_ERROR = "The saved daily schedule is invalid. Start the schedule again."

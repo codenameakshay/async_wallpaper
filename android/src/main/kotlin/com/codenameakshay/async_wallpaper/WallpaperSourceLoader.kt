@@ -1175,12 +1175,12 @@ class WallpaperSourceLoader(
           val cachedEntry = WallpaperFastCache.getUrlForRevalidation(appContext, cacheKey)
           val fingerprintMatches = cachedEntry != null &&
             (revalidation.contentFingerprint == null || cachedEntry.contentFingerprint == revalidation.contentFingerprint)
-          if (!fingerprintMatches) {
+          if (cachedEntry == null || !fingerprintMatches) {
             // Entry was evicted or replaced concurrently before 304 arrived; re-issue unconditional GET once.
             revalidation = null
             continue
           }
-          val verifiedEntry = cachedEntry!!
+          val verifiedEntry = cachedEntry
           if (noStore) {
             // Server explicitly forbade caching on 304: evict stale validator entry from RAM + disk.
             WallpaperFastCache.removeUrl(appContext, cacheKey)

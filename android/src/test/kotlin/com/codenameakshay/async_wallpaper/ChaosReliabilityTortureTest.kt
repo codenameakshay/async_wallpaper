@@ -228,17 +228,20 @@ class ChaosReliabilityTortureTest {
     try {
       // 1. 16 threads on the same URL execute exactly 1 leader fetch
       val singleKeyExecutions = AtomicInteger(0)
+      val ready1 = CountDownLatch(16)
       val gate1 = CountDownLatch(1)
       val sameKeyFutures = (0 until 16).map {
         pool.submit<ByteArray> {
+          ready1.countDown()
           assertTrue(gate1.await(5, TimeUnit.SECONDS))
           WallpaperFastCache.coalesceUrlFetch("https://cdn.example.com/16way.jpg") {
             singleKeyExecutions.incrementAndGet()
-            Thread.sleep(60)
+            Thread.sleep(150)
             byteArrayOf(1, 2, 3, 4)
           }
         }
       }
+      assertTrue(ready1.await(5, TimeUnit.SECONDS))
       gate1.countDown()
       sameKeyFutures.forEach { future ->
         assertArrayEquals(byteArrayOf(1, 2, 3, 4), future.get(10, TimeUnit.SECONDS))
@@ -247,20 +250,23 @@ class ChaosReliabilityTortureTest {
 
       // 2. 16 threads on a failing URL execute 1 leader, all 16 fail cleanly, and next 16-thread wave succeeds
       val failExecutions = AtomicInteger(0)
+      val ready2 = CountDownLatch(16)
       val gate2 = CountDownLatch(1)
       val failFutures = (0 until 16).map {
         pool.submit<Boolean> {
+          ready2.countDown()
           assertTrue(gate2.await(5, TimeUnit.SECONDS))
           val thrown = runCatching {
             WallpaperFastCache.coalesceUrlFetch<String>("https://cdn.example.com/16way-fail.jpg") {
               failExecutions.incrementAndGet()
-              Thread.sleep(60)
+              Thread.sleep(150)
               throw IOException("upstream 503")
             }
           }.exceptionOrNull()
           thrown is IOException
         }
       }
+      assertTrue(ready2.await(5, TimeUnit.SECONDS))
       gate2.countDown()
       failFutures.forEach { future ->
         assertTrue("Every waiter must observe leader IOException", future.get(10, TimeUnit.SECONDS))
@@ -268,17 +274,20 @@ class ChaosReliabilityTortureTest {
       assertEquals(1, failExecutions.get())
 
       val recoverExecutions = AtomicInteger(0)
+      val ready3 = CountDownLatch(16)
       val gate3 = CountDownLatch(1)
       val recoverFutures = (0 until 16).map {
         pool.submit<String> {
+          ready3.countDown()
           assertTrue(gate3.await(5, TimeUnit.SECONDS))
           WallpaperFastCache.coalesceUrlFetch("https://cdn.example.com/16way-fail.jpg") {
             recoverExecutions.incrementAndGet()
-            Thread.sleep(40)
+            Thread.sleep(150)
             "recovered-ok"
           }
         }
       }
+      assertTrue(ready3.await(5, TimeUnit.SECONDS))
       gate3.countDown()
       recoverFutures.forEach { future ->
         assertEquals("recovered-ok", future.get(10, TimeUnit.SECONDS))

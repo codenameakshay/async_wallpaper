@@ -8,10 +8,8 @@ import android.graphics.Paint
 import android.graphics.Point
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
-import android.os.Build
 import android.view.Display
 import android.view.Surface
-import android.view.WindowManager
 import androidx.core.graphics.createBitmap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.floor
@@ -357,24 +355,7 @@ object BitmapTransformer {
     }
 
     val display = appContext.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
-    val computed = if (display != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      // Use a DisplayContext so WindowManager.maximumWindowMetrics is StrictMode-clean AND
-      // reflects the active display resolution setting (e.g. FHD+ mode or wm size overrides).
-      val bounds = runCatching {
-        appContext.createDisplayContext(display)
-          .getSystemService(WindowManager::class.java)
-          ?.maximumWindowMetrics
-          ?.bounds
-      }.getOrNull()
-      if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
-        val rotated = display.rotation == Surface.ROTATION_90 || display.rotation == Surface.ROTATION_270
-        BitmapTransformMath.wallpaperCanvasSize(bounds.width(), bounds.height(), rotated)
-      } else {
-        fallbackCanvasSize(display, metricsWidth, metricsHeight)
-      }
-    } else {
-      fallbackCanvasSize(display, metricsWidth, metricsHeight)
-    }
+    val computed = fallbackCanvasSize(display, metricsWidth, metricsHeight)
     cachedCanvasSize = CachedCanvasSize(orientation, metricsWidth, metricsHeight, computed)
     return computed
   }

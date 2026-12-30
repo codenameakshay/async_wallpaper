@@ -10,6 +10,10 @@ import java.net.HttpURLConnection
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.UnknownHostException
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadLocalRandom
 import javax.net.ssl.SSLException
@@ -133,14 +137,49 @@ internal object HttpTransferPolicy {
     return status == 408 || status == 429 || status == 502 || status == 503 || status == 504
   }
 
-  /** Transient socket/connection errors safe to retry for idempotent GET requests. */
+  /**
+   * Transient socket/connection errors safe to retry for idempotent GET requests.
+   *
+   * Walks the full [Throwable.cause] chain (cycle-safe, max depth 8) because Android 15 libcore
+   * OkHttp can wrap [EOFException] inside a plain [IOException] ("unexpected end of stream").
+   * Never retries when [SSLException] or [UnknownHostException] appears anywhere in the chain.
+   */
   fun isRetryableNetworkException(error: Throwable): Boolean {
-    if (error is SSLException) return false
-    return error is EOFException ||
-      error is SocketException ||
-      error is SocketTimeoutException ||
-      error is ConnectException
+    val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+    var current: Throwable? = error
+    var depth = 0
+    var sawRetryable = false
+    while (current != null && depth < MAX_CAUSE_DEPTH && visited.add(current)) {
+      if (current is SSLException || current is UnknownHostException) {
+        return false
+      }
+      if (
+        current is EOFException ||
+        current is SocketException ||
+        current is SocketTimeoutException ||
+        current is ConnectException
+      ) {
+        sawRetryable = true
+      } else if (current is IOException) {
+        val msg = current.message?.lowercase(Locale.ROOT)
+        if (
+          msg != null &&
+          (
+            msg.contains("unexpected end of stream") ||
+              msg.contains("stream was reset") ||
+              msg.contains("connection reset")
+            )
+        ) {
+          sawRetryable = true
+        }
+      }
+      current = current.cause
+      depth++
+    }
+    return sawRetryable
   }
+
+  private const val MAX_CAUSE_DEPTH = 8
 
   fun parseRetryAfterMillis(headerValue: String?): Long? {
     val trimmed = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null

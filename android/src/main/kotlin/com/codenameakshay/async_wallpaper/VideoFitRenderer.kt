@@ -20,6 +20,12 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Thrown when [VideoFitRenderer.create] does not finish within its bound and EGL may still touch the Surface. */
+internal class RendererInitTimeoutException(
+  message: String,
+  cause: Throwable? = null,
+) : IOException(message, cause)
+
 /** Only fitCenter needs the renderer; centerCrop is handled by MediaPlayer itself. */
 internal fun VideoWallpaperScaleMode.usesFitRenderer(): Boolean = this == VideoWallpaperScaleMode.FIT_CENTER
 
@@ -50,7 +56,7 @@ internal fun fitCenterViewport(videoWidth: Int, videoHeight: Int, surfaceWidth: 
  */
 internal class VideoFitRenderer private constructor(
   private val target: Surface,
-  private val onUnhealthy: (() -> Unit)? = null,
+  private val onUnhealthy: ((VideoFitRenderer) -> Unit)? = null,
 ) {
   private val thread = HandlerThread("AsyncWallpaperVideoFit").apply { start() }
   private val handler = Handler(thread.looper)
@@ -319,7 +325,7 @@ internal class VideoFitRenderer private constructor(
       val error = EGL14.eglGetError()
       Log.w(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(error)}")
       if (isFatalSwapError(error) && unhealthy.compareAndSet(false, true)) {
-        onUnhealthy?.invoke()
+        onUnhealthy?.invoke(this)
       }
     }
   }
@@ -415,7 +421,7 @@ internal class VideoFitRenderer private constructor(
       target: Surface,
       surfaceWidth: Int,
       surfaceHeight: Int,
-      onUnhealthy: (() -> Unit)? = null,
+      onUnhealthy: ((VideoFitRenderer) -> Unit)? = null,
     ): VideoFitRenderer? {
       val renderer = VideoFitRenderer(target, onUnhealthy)
       val ready = CountDownLatch(1)
@@ -444,12 +450,12 @@ internal class VideoFitRenderer private constructor(
       } catch (error: InterruptedException) {
         Thread.currentThread().interrupt()
         renderer.releaseAsync()
-        throw IOException("Interrupted while initializing the video fit renderer", error)
+        throw RendererInitTimeoutException("Interrupted while initializing the video fit renderer", error)
       }
       if (!completed) {
         // Avoid blocking another TIMEOUT_MILLIS on the caller thread; trigger async teardown.
         renderer.releaseAsync()
-        throw IOException("The video fit renderer did not initialize within $TIMEOUT_MILLIS ms")
+        throw RendererInitTimeoutException("The video fit renderer did not initialize within $TIMEOUT_MILLIS ms")
       }
       return renderer.takeIf { initialized }
     }

@@ -3,11 +3,10 @@ package com.codenameakshay.async_wallpaper
 import android.app.WallpaperManager
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.media.ExifInterface
 import android.os.Build
 import android.system.ErrnoException
 import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -46,6 +45,60 @@ internal enum class RotationStartResult {
 
 /** A fully-written immutable playlist directory and the paths that will be persisted for it. */
 internal data class PreparedRotationGeneration(val directory: File, val paths: List<String>)
+
+/**
+ * Process-wide `Os.link` capability probe. On Android 10–15 where SELinux denies `link(2)` with
+ * `EACCES`/`EPERM`, disables further attempts after the first denial to avoid SELinux audit spam.
+ */
+internal object HardlinkSupport {
+  private val supported = AtomicBoolean(true)
+
+  fun tryLink(source: File, destination: File): Boolean {
+    if (!supported.get()) return false
+    return try {
+      Os.link(source.absolutePath, destination.absolutePath)
+      true
+    } catch (error: ErrnoException) {
+      if (error.errno == OsConstants.EACCES || error.errno == OsConstants.EPERM) {
+        supported.set(false)
+      }
+      false
+    } catch (_: Throwable) {
+      false
+    }
+  }
+}
+
+/** A prepared generation whose [RotationStagingLeases] lease was acquired before rename. */
+internal class LeasedRotationGeneration(
+  val prepared: PreparedRotationGeneration,
+) : java.io.Closeable {
+  private val released = AtomicBoolean(false)
+
+  override fun close() {
+    if (released.compareAndSet(false, true)) {
+      RotationStagingLeases.release(prepared.directory)
+    }
+  }
+}
+
+/** Holds an off-lock staged rotation ready to be committed atomically under the coordinator lock. */
+internal data class StagedRotation(
+  val validated: WallpaperRotationRequestValidator.ValidatedRequest,
+  val generationDir: File,
+  val cachedPaths: List<String>,
+  internal val config: WallpaperRotationConfigData,
+  internal val prepared: PreparedRotationGeneration,
+  private val onRelease: () -> Unit,
+) : java.io.Closeable {
+  private val closed = AtomicBoolean(false)
+
+  override fun close() {
+    if (closed.compareAndSet(false, true)) {
+      onRelease()
+    }
+  }
+}
 
 /** Tracks active staging and in-flight generation directories so concurrent cleanup never deletes them. */
 internal object RotationStagingLeases {
@@ -134,12 +187,16 @@ internal object WallpaperFileApplier {
   }
 }
 
-/** Writes each replacement into a new directory without mutating the currently referenced cache. */
-internal fun prepareRotationGeneration(
+/**
+ * Writes each replacement into a new directory without mutating the currently referenced cache,
+ * acquiring the `generation` lease BEFORE renaming `staging -> generation` so a concurrent cleanup
+ * cannot delete the newly published directory during the handoff window.
+ */
+internal fun prepareLeasedRotationGeneration(
   cacheRoot: File,
   generationId: String = UUID.randomUUID().toString(),
   fill: (File) -> List<String>,
-): PreparedRotationGeneration? {
+): LeasedRotationGeneration? {
   if (!cacheRoot.exists() && !cacheRoot.mkdirs()) {
     return null
   }
@@ -149,6 +206,7 @@ internal fun prepareRotationGeneration(
   }
   val staging = File(cacheRoot, ".staging-$generationId")
   RotationStagingLeases.acquire(staging)
+  var generationLeased = false
   try {
     if (!staging.mkdirs()) {
       return null
@@ -158,14 +216,31 @@ internal fun prepareRotationGeneration(
       staging.deleteRecursively()
       return null
     }
+    RotationStagingLeases.acquire(generation)
+    generationLeased = true
     if (!staging.renameTo(generation)) {
       staging.deleteRecursively()
       return null
     }
-    return PreparedRotationGeneration(generation, names.map { File(generation, it).absolutePath })
+    val prepared = PreparedRotationGeneration(generation, names.map { File(generation, it).absolutePath })
+    val leased = LeasedRotationGeneration(prepared)
+    generationLeased = false // Ownership transferred to LeasedRotationGeneration.
+    return leased
   } finally {
+    if (generationLeased) {
+      RotationStagingLeases.release(generation)
+    }
     RotationStagingLeases.release(staging)
   }
+}
+
+/** Writes each replacement into a new directory without mutating the currently referenced cache. */
+internal fun prepareRotationGeneration(
+  cacheRoot: File,
+  generationId: String = UUID.randomUUID().toString(),
+  fill: (File) -> List<String>,
+): PreparedRotationGeneration? {
+  return prepareLeasedRotationGeneration(cacheRoot, generationId, fill)?.use { it.prepared }
 }
 
 /** Remove only unreferenced generation directories after the preference pointer has committed. */
@@ -174,12 +249,14 @@ internal fun cleanupUnusedRotationGenerations(cacheRoot: File, current: File) {
     val currentPath = current.canonicalFile
     cacheRoot.listFiles().orEmpty().forEach { candidate ->
       try {
-        if (RotationStagingLeases.isProtected(candidate)) {
+        val candidateCanonical = candidate.canonicalFile
+        if (RotationStagingLeases.isProtected(candidateCanonical)) {
           return@forEach
         }
-        if (candidate.name.startsWith(GENERATION_PREFIX) && candidate.canonicalFile != currentPath) {
+        val name = candidate.name
+        if (name.startsWith(GENERATION_PREFIX) && candidateCanonical != currentPath) {
           candidate.deleteRecursively()
-        } else if (candidate.name.startsWith(STAGING_PREFIX)) {
+        } else if (name.startsWith(STAGING_PREFIX)) {
           candidate.deleteRecursively()
         }
       } catch (_: IOException) {
@@ -228,6 +305,75 @@ internal class WallpaperRotationEngine(
   }
 
   /**
+   * Stages all rotation sources into a leased, immutable generation directory completely outside
+   * [WallpaperRotationCoordinator]. Callers must close the returned [StagedRotation] (typically
+   * via `.use { ... }`) after committing under the coordinator lock.
+   */
+  internal fun stageRotation(config: WallpaperRotationConfigData): StagedRotation? {
+    val intervalMinutes = config.intervalMinutes?.toInt() ?: return null
+    if (intervalMinutes < MIN_INTERVAL_MINUTES) {
+      WallpaperRotationCoordinator.withLock {
+        store.setLastError("Rotation interval must be at least 15 minutes.")
+      }
+      return null
+    }
+
+    val sources = config.sources.orEmpty()
+    val leased = prepareLeasedLocalFiles(sources)
+    if (leased == null) {
+      WallpaperRotationCoordinator.withLock {
+        store.setLastError("No valid wallpapers available for rotation.")
+      }
+      return null
+    }
+    return StagedRotation(
+      validated = WallpaperRotationRequestValidator.ValidatedRequest(intervalMinutes),
+      generationDir = leased.prepared.directory,
+      cachedPaths = leased.prepared.paths,
+      config = config,
+      prepared = leased.prepared,
+      onRelease = { leased.close() },
+    )
+  }
+
+  /** Commits a [StagedRotation] under [WallpaperRotationCoordinator] and applies wallpaper #0. */
+  internal fun commitStagedRotation(staged: StagedRotation): RotationStartResult {
+    return WallpaperRotationCoordinator.withLock {
+      val config = staged.config
+      val sources = config.sources.orEmpty()
+      val storedConfig = StoredWallpaperRotationConfig(
+        localSources = staged.cachedPaths,
+        requestedSourceCount = sources.size,
+        target = targetToStored(config.target),
+        intervalMinutes = staged.validated.intervalMinutes,
+        enableIntervalTrigger = config.enableIntervalTrigger == true,
+        enableChargingTrigger = config.enableChargingTrigger == true,
+        enableTimeOfDayTrigger = config.enableTimeOfDayTrigger == true,
+        activeHoursStart = config.activeHoursStart?.toInt() ?: WallpaperRotationStore.DEFAULT_ACTIVE_HOURS_START,
+        activeHoursEnd = config.activeHoursEnd?.toInt() ?: WallpaperRotationStore.DEFAULT_ACTIVE_HOURS_END,
+        orderType = orderTypeToStored(config.orderType),
+      )
+      val saved = commitRotationGeneration(getRotationCacheDirectory(), staged.prepared) { paths ->
+        store.saveConfig(storedConfig.copy(localSources = paths))
+      }
+      if (!saved) {
+        store.setLastError("Unable to save rotation configuration.")
+        return@withLock RotationStartResult.REJECTED
+      }
+
+      val firstApplySuccess = applyNextWallpaper()
+      if (!firstApplySuccess) {
+        store.setLastError("Unable to apply initial wallpaper from playlist.")
+      }
+      if (firstApplySuccess) {
+        RotationStartResult.STARTED
+      } else {
+        RotationStartResult.FAILED_AFTER_SAVE
+      }
+    }
+  }
+
+  /**
    * Replaces the cached playlist and starts rotation.
    *
    * Prepares the immutable generation directory outside the coordinator lock (protected by
@@ -235,59 +381,8 @@ internal class WallpaperRotationEngine(
    * then acquires the coordinator lock for the atomic pointer swap and initial wallpaper apply.
    */
   fun startRotation(config: WallpaperRotationConfigData): RotationStartResult {
-    val intervalMinutes = config.intervalMinutes?.toInt() ?: return RotationStartResult.REJECTED
-    if (intervalMinutes < MIN_INTERVAL_MINUTES) {
-      WallpaperRotationCoordinator.withLock {
-        store.setLastError("Rotation interval must be at least 15 minutes.")
-      }
-      return RotationStartResult.REJECTED
-    }
-
-    val sources = config.sources.orEmpty()
-    val prepared = prepareLocalFiles(sources)
-    if (prepared == null) {
-      WallpaperRotationCoordinator.withLock {
-        store.setLastError("No valid wallpapers available for rotation.")
-      }
-      return RotationStartResult.REJECTED
-    }
-
-    RotationStagingLeases.acquire(prepared.directory)
-    try {
-      return WallpaperRotationCoordinator.withLock {
-        val storedConfig = StoredWallpaperRotationConfig(
-          localSources = prepared.paths,
-          requestedSourceCount = sources.size,
-          target = targetToStored(config.target),
-          intervalMinutes = intervalMinutes,
-          enableIntervalTrigger = config.enableIntervalTrigger == true,
-          enableChargingTrigger = config.enableChargingTrigger == true,
-          enableTimeOfDayTrigger = config.enableTimeOfDayTrigger == true,
-          activeHoursStart = config.activeHoursStart?.toInt() ?: WallpaperRotationStore.DEFAULT_ACTIVE_HOURS_START,
-          activeHoursEnd = config.activeHoursEnd?.toInt() ?: WallpaperRotationStore.DEFAULT_ACTIVE_HOURS_END,
-          orderType = orderTypeToStored(config.orderType),
-        )
-        val saved = commitRotationGeneration(getRotationCacheDirectory(), prepared) { paths ->
-          store.saveConfig(storedConfig.copy(localSources = paths))
-        }
-        if (!saved) {
-          store.setLastError("Unable to save rotation configuration.")
-          return@withLock RotationStartResult.REJECTED
-        }
-
-        val firstApplySuccess = applyNextWallpaper()
-        if (!firstApplySuccess) {
-          store.setLastError("Unable to apply initial wallpaper from playlist.")
-        }
-        if (firstApplySuccess) {
-          RotationStartResult.STARTED
-        } else {
-          RotationStartResult.FAILED_AFTER_SAVE
-        }
-      }
-    } finally {
-      RotationStagingLeases.release(prepared.directory)
-    }
+    val staged = stageRotation(config) ?: return RotationStartResult.REJECTED
+    return staged.use { prepared -> commitStagedRotation(prepared) }
   }
 
   fun applyNextWallpaper(): Boolean = applyNextWallpaper(updateIntervalNextRun = false)
@@ -380,8 +475,8 @@ internal class WallpaperRotationEngine(
     return list
   }
 
-  private fun prepareLocalFiles(sources: List<RotationSourceData?>): PreparedRotationGeneration? =
-    prepareRotationGeneration(getRotationCacheDirectory()) { stagingDir ->
+  private fun prepareLeasedLocalFiles(sources: List<RotationSourceData?>): LeasedRotationGeneration? =
+    prepareLeasedRotationGeneration(getRotationCacheDirectory()) { stagingDir ->
       cacheSourcesBatch(
         sources = sources,
         stagingDir = stagingDir,
@@ -626,13 +721,13 @@ internal class WallpaperRotationEngine(
         )
         return false
       }
-      val key = sha256Hex("$identity|${canvasW}x${canvasH}")
+      val key = sha256Hex("$BLOB_KEY_VERSION$identity|${canvasW}x${canvasH}")
       blobFile = File(blobDir, "$key.jpg")
       if (tryHitBlobCache(blobFile, targetFile)) {
         return true
       }
 
-      // Zero-recompress passthrough for already display-sized, upright, non-truncated JPEGs.
+      // Zero-recompress passthrough for already display-sized, upright, non-truncated, privacy-clean JPEGs.
       val sourceFile = File(trimmed)
       if (isExactSizeUprightJpeg(sourceFile, canvasW, canvasH)) {
         val copied = runCatching {
@@ -645,11 +740,11 @@ internal class WallpaperRotationEngine(
         }
       }
     } else if (type == RotationSourceTypeData.URL) {
-      // Content-keyed display-sized JPEG reuse for URLs with fresh cached bytes.
+      // Content-keyed display-sized JPEG reuse for URLs with fresh cached bytes (zero double SHA-256).
       val cachedUrl = WallpaperFastCache.getUrl(appContext, trimmed)
       if (cachedUrl != null) {
         val urlBytesKey = sha256Hex(
-          "URL:${WallpaperFastCache.bytesFingerprint(cachedUrl.bytes)}|${canvasW}x${canvasH}",
+          "${BLOB_KEY_VERSION}URL:${cachedUrl.contentFingerprint}|${canvasW}x${canvasH}",
         )
         blobFile = File(blobDir, "$urlBytesKey.jpg")
         if (tryHitBlobCache(blobFile, targetFile)) {
@@ -672,26 +767,28 @@ internal class WallpaperRotationEngine(
       Thread.currentThread().interrupt()
       return false
     }
+    var decodedContentFingerprint: String? = null
     val cached = try {
       if (failFast && failed?.get() == true) {
         false
       } else {
-        cacheSource(wallpaperSource, targetFile, canvasW, canvasH)
+        val result = cacheSource(wallpaperSource, targetFile, canvasW, canvasH)
+        decodedContentFingerprint = result.contentFingerprint
+        result.cached
       }
     } finally {
       decodePermits.release()
     }
 
     if (cached) {
-      val resolvedBlob = blobFile ?: if (type == RotationSourceTypeData.URL) {
-        WallpaperFastCache.getUrl(appContext, trimmed)?.let { freshUrl ->
-          val urlBytesKey = sha256Hex(
-            "URL:${WallpaperFastCache.bytesFingerprint(freshUrl.bytes)}|${canvasW}x${canvasH}",
-          )
+      // Always key URL blobs by the exact fingerprint of the bytes actually decoded (never re-query).
+      val resolvedBlob = if (type == RotationSourceTypeData.FILE) {
+        blobFile
+      } else {
+        decodedContentFingerprint?.let { fp ->
+          val urlBytesKey = sha256Hex("${BLOB_KEY_VERSION}URL:$fp|${canvasW}x${canvasH}")
           File(blobDir, "$urlBytesKey.jpg")
         }
-      } else {
-        null
       }
       if (resolvedBlob != null) {
         storeInBlobCache(targetFile, blobDir, resolvedBlob)
@@ -699,6 +796,8 @@ internal class WallpaperRotationEngine(
     }
     return cached
   }
+
+  private data class CacheSourceOutcome(val cached: Boolean, val contentFingerprint: String? = null)
 
   private fun tryHitBlobCache(blobFile: File, targetFile: File): Boolean {
     if (!blobFile.isFile || blobFile.length() <= 0L) {
@@ -724,14 +823,15 @@ internal class WallpaperRotationEngine(
     targetFile: File,
     canvasWidth: Int,
     canvasHeight: Int,
-  ): Boolean {
+  ): CacheSourceOutcome {
     return runCatching {
-      val bitmap = sourceLoader.load(
+      val loaded = sourceLoader.loadWithMetadata(
         source,
         canvasWidth,
         canvasHeight,
         WallpaperScaleModeData.CENTER_CROP,
       )
+      val bitmap = loaded.bitmap
       try {
         writeCachedJpeg(bitmap, targetFile, canvasWidth, canvasHeight)
       } finally {
@@ -739,10 +839,10 @@ internal class WallpaperRotationEngine(
           bitmap.recycle()
         }
       }
-      true
+      CacheSourceOutcome(cached = true, contentFingerprint = loaded.contentFingerprint)
     }.getOrElse {
       Log.e(TAG, "Failed to cache rotation wallpaper: ${logSafeSourceLabel(source)}", it)
-      false
+      CacheSourceOutcome(cached = false)
     }
   }
 
@@ -810,13 +910,8 @@ internal class WallpaperRotationEngine(
     if (destination.exists()) {
       destination.delete()
     }
-    try {
-      Os.link(source.absolutePath, destination.absolutePath)
+    if (HardlinkSupport.tryLink(source, destination)) {
       return
-    } catch (_: ErrnoException) {
-      // Cross-filesystem (EXDEV) or unsupported filesystem; fall back to channel copy.
-    } catch (_: Throwable) {
-      // Safe fallback in JVM unit tests where android.system.Os may be stubbed.
     }
     copyFileFast(source, destination, sync = syncOnCopy)
   }
@@ -879,7 +974,8 @@ internal class WallpaperRotationEngine(
 
   private fun getRotationCacheDirectory(): File = File(appContext.filesDir, CACHE_DIR_NAME)
 
-  private fun getBlobCacheDirectory(): File = File(getRotationCacheDirectory(), BLOB_CACHE_DIR_NAME)
+  /** Dedicated top-level blob cache so stopping rotation or committing a daily schedule keeps blobs warm. */
+  private fun getBlobCacheDirectory(): File = File(appContext.filesDir, BLOB_CACHE_DIR_NAME)
 
   private fun positiveModulo(value: Int, size: Int): Int {
     if (size == 0) {
@@ -905,7 +1001,8 @@ internal class WallpaperRotationEngine(
   companion object {
     private const val TAG = "WallpaperRotation"
     internal const val CACHE_DIR_NAME = "wallpaper_rotation"
-    private const val BLOB_CACHE_DIR_NAME = ".blobs"
+    internal const val BLOB_CACHE_DIR_NAME = "async_wallpaper_blobs"
+    private const val BLOB_KEY_VERSION = "v1:"
     private const val MAX_BLOB_CACHE_ENTRIES = 64
     private const val BLOB_TRIM_INTERVAL = 8
     private const val BLOB_TOUCH_INTERVAL_MS = 60_000L
@@ -916,7 +1013,10 @@ internal class WallpaperRotationEngine(
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val blobEvictionLock = Any()
     private val blobInsertCounter = AtomicInteger(0)
-    private val threadLocalSha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+    // API 24-compatible ThreadLocal (ThreadLocal.withInitial requires API 26).
+    private val threadLocalSha256 = object : ThreadLocal<MessageDigest>() {
+      override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+    }
     private val decodePermits = Semaphore(
       minOf(4, maxOf(2, Runtime.getRuntime().availableProcessors() / 2)),
     )
@@ -934,7 +1034,7 @@ internal class WallpaperRotationEngine(
       ).apply { allowCoreThreadTimeOut(true) }
     }
 
-    /** Single-syscall file identity when `Os.stat` is available, with safe File fallback. */
+    /** Single-syscall file identity including `st_ctim` when `Os.stat` is available, with safe File fallback. */
     internal fun statFileIdentity(path: String): String? {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
         try {
@@ -944,10 +1044,11 @@ internal class WallpaperRotationEngine(
             return null
           }
           val mt = st.st_mtim
-          if (mt.tv_nsec != 0L) {
-            return "S:${st.st_dev}:${st.st_ino}:${st.st_size}:${mt.tv_sec}:${mt.tv_nsec}"
+          val ct = st.st_ctim
+          if (mt.tv_nsec != 0L || ct.tv_nsec != 0L) {
+            return "S:${st.st_dev}:${st.st_ino}:${st.st_size}:${mt.tv_sec}:${mt.tv_nsec}:${ct.tv_sec}:${ct.tv_nsec}"
           }
-          return "P:$path:${st.st_size}:${mt.tv_sec}"
+          return "P:$path:${st.st_size}:${mt.tv_sec}:${ct.tv_sec}"
         } catch (_: ErrnoException) {
           return null
         } catch (_: Throwable) {
@@ -962,41 +1063,73 @@ internal class WallpaperRotationEngine(
     }
 
     /**
-     * Checks whether [file] is a complete, non-truncated, upright JPEG already sized to
-     * [targetWidth]x[targetHeight] so rotation caching can copy it directly without decode/re-encode.
+     * Single-open check for whether [file] is a complete, non-truncated, RGB/grayscale upright JPEG
+     * already sized to [targetWidth]x[targetHeight] with no EXIF/XMP metadata (so passthrough
+     * neither mis-orients nor leaks GPS/EXIF metadata compared to re-encoding).
      */
     internal fun isExactSizeUprightJpeg(file: File, targetWidth: Int, targetHeight: Int): Boolean {
       if (targetWidth <= 0 || targetHeight <= 0) return false
       return runCatching {
         val length = file.length()
-        if (length < 4L || length > MAX_PASSTHROUGH_JPEG_BYTES) return@runCatching false
+        if (length < 16L || length > MAX_PASSTHROUGH_JPEG_BYTES) return@runCatching false
         RandomAccessFile(file, "r").use { raf ->
-          val b0 = raf.read()
-          val b1 = raf.read()
-          if (b0 != 0xFF || b1 != 0xD8) return@runCatching false
-          // Check trailing bytes for JPEG EOI (FF D9), allowing minor trailing padding up to 16 bytes.
+          if (raf.read() != 0xFF || raf.read() != 0xD8) return@runCatching false
+
+          // Single-pass marker walk: find SOF dimensions/components; skip passthrough if APP1
+          // (EXIF/GPS/XMP) is present so metadata is always stripped by the normal re-encode path.
+          var sofWidth = -1
+          var sofHeight = -1
+          var sofComponents = -1
+          while (raf.filePointer < length) {
+            var b = raf.read()
+            if (b < 0) return@runCatching false
+            while (b != 0xFF) {
+              b = raf.read()
+              if (b < 0) return@runCatching false
+            }
+            var marker = raf.read()
+            while (marker == 0xFF) {
+              marker = raf.read()
+            }
+            if (marker < 0 || marker == 0xD9 || marker == 0xDA) break
+            if (marker in 0xD0..0xD8 || marker == 0x01) continue
+            val segLen = raf.readUnsignedShort()
+            if (segLen < 2) return@runCatching false
+            val payloadLen = segLen - 2
+            if (marker == 0xE1) {
+              // APP1 (EXIF / XMP): fall back to normal decode+re-encode to preserve orientation & strip GPS/EXIF.
+              return@runCatching false
+            }
+            val isSof = (marker in 0xC0..0xC3) || (marker in 0xC5..0xC7) ||
+              (marker in 0xC9..0xCB) || (marker in 0xCD..0xCF)
+            if (isSof) {
+              if (payloadLen < 6) return@runCatching false
+              raf.read() // precision
+              sofHeight = raf.readUnsignedShort()
+              sofWidth = raf.readUnsignedShort()
+              sofComponents = raf.read()
+              break
+            }
+            val nextPos = raf.filePointer + payloadLen
+            if (nextPos > length) return@runCatching false
+            raf.seek(nextPos)
+          }
+
+          if (sofWidth != targetWidth || sofHeight != targetHeight) return@runCatching false
+          if (sofComponents != 1 && sofComponents != 3) return@runCatching false
+
+          // Verify JPEG EOI (FF D9) near EOF so truncated files never pass through.
           val tailSize = minOf(16L, length - 2L).toInt()
           raf.seek(length - tailSize)
           val tail = ByteArray(tailSize)
           raf.readFully(tail)
-          var hasEoi = false
           for (i in tail.size - 2 downTo 0) {
             if ((tail[i].toInt() and 0xFF) == 0xFF && (tail[i + 1].toInt() and 0xFF) == 0xD9) {
-              hasEoi = true
-              break
+              return@runCatching true
             }
           }
-          if (!hasEoi) return@runCatching false
+          false
         }
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth != targetWidth || bounds.outHeight != targetHeight) return@runCatching false
-        if (!"image/jpeg".equals(bounds.outMimeType, ignoreCase = true)) return@runCatching false
-        val orientation = ExifInterface(file.absolutePath).getAttributeInt(
-          ExifInterface.TAG_ORIENTATION,
-          ExifInterface.ORIENTATION_NORMAL,
-        )
-        orientation == ExifInterface.ORIENTATION_UNDEFINED || orientation == ExifInterface.ORIENTATION_NORMAL
       }.getOrDefault(false)
     }
 

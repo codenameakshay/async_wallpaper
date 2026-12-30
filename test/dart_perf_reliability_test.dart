@@ -158,6 +158,22 @@ void main() {
       );
       expect(failed, isFalse);
     });
+
+    test('can be intercepted via debugSetPrewarmHandler', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      StaticWallpaperRequest? intercepted;
+      AsyncWallpaper.debugSetPrewarmHandler((request) async {
+        intercepted = request;
+        return true;
+      });
+
+      const req = StaticWallpaperRequest(
+        source: WallpaperSource.url('https://example.com/hook.jpg'),
+        target: WallpaperTarget.both,
+      );
+      expect(await AsyncWallpaper.prewarmWallpaper(req), isTrue);
+      expect(intercepted, same(req));
+    });
   });
 
   group('Query memoization & in-flight deduplication', () {
@@ -316,6 +332,7 @@ void main() {
           'content://',
           'content:///no-host',
           'content://@/',
+          'content://[x]/',
           'content://media:/a',
           'content://media/a b',
           'content://media/a\nb',

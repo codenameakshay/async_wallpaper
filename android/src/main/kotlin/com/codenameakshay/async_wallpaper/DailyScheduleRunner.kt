@@ -58,7 +58,7 @@ internal object DailyScheduleRunner {
     val store = DailyScheduleStore(appContext)
     val engine = WallpaperRotationEngine(appContext, WallpaperRotationStore(appContext))
     val cacheRoot = File(appContext.filesDir, CACHE_DIR_NAME)
-    val prepared = prepareRotationGeneration(cacheRoot) { staging ->
+    val leased = prepareLeasedRotationGeneration(cacheRoot) { staging ->
       engine.cacheSourcesBatch(
         sources = entries.map { it.source },
         stagingDir = staging,
@@ -66,15 +66,15 @@ internal object DailyScheduleRunner {
         failFast = true,
       )
     }
-    if (prepared == null) {
+    if (leased == null) {
       WallpaperRotationCoordinator.withLock {
         store.setLastError("Unable to cache every daily schedule wallpaper.")
       }
       return false
     }
-    RotationStagingLeases.acquire(prepared.directory)
-    try {
-      return WallpaperRotationCoordinator.withLock {
+    return leased.use { owned ->
+      val prepared = owned.prepared
+      WallpaperRotationCoordinator.withLock {
         val target = WallpaperFileApplier.targetToStored(request.target)
         val schedule = StoredDailySchedule(
           entries.mapIndexed { index, entry -> DailyScheduleEntry(entry.minuteOfDay, prepared.paths[index]) },
@@ -99,8 +99,6 @@ internal object DailyScheduleRunner {
           restoreCurrent = { applyCurrent(appContext, force = true).outcome in successfulRestoreOutcomes },
         )
       }
-    } finally {
-      RotationStagingLeases.release(prepared.directory)
     }
   }
 
@@ -341,7 +339,10 @@ internal fun applyDailyScheduleCurrent(
   val owner = DailyScheduleMath.ownerIndexAt(schedule.minutes, nowMs, timeZone)
   fun result(outcome: DailyScheduleApplyOutcomeData) =
     DailyScheduleApplyResultData(outcome = outcome, entryIndex = owner.toLong())
-  if (hasMissingCacheFile(schedule)) {
+  // Always verify the target entry file directly (catches in-place O_TRUNC which leaves directory mtime unchanged).
+  val ownerFile = File(schedule.entries[owner].path)
+  if (!ownerFile.isFile || ownerFile.length() <= 0L || hasMissingCacheFile(schedule)) {
+    cachedDirPresence = null
     cancelAlarm()
     store.recordApplyFailure(MISSING_CACHE_ERROR, nextSwitchEpochMs = 0L, clearLastApplied = force)
     return result(DailyScheduleApplyOutcomeData.FAILED)

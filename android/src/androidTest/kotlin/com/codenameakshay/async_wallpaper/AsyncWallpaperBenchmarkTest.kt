@@ -1,5 +1,6 @@
 package com.codenameakshay.async_wallpaper
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -13,6 +14,9 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.util.Base64
 import android.util.Log
 import android.view.Surface
@@ -132,7 +136,7 @@ class AsyncWallpaperBenchmarkTest {
     Log.i(TAG, "Device display canvas: ${displayW}x${displayH}, SDK=${android.os.Build.VERSION.SDK_INT}")
 
     // Create deterministic realistic photographic-like gradient+noise images
-    jpeg12MpExif90Files = (0 until 5).map { idx ->
+    jpeg12MpExif90Files = (0 until 6).map { idx ->
       val file = File(benchDir, "photo_12mp_exif90_$idx.jpg")
       generateJpeg(file, 4000, 3000, seed = idx + 1, quality = 90)
       ExifInterface(file.absolutePath).apply {
@@ -390,6 +394,52 @@ class AsyncWallpaperBenchmarkTest {
         ),
       )
       assertEquals(OperationStatusData.APPLIED, res.status)
+    }
+
+    // 4h. Prewarm a fresh 12MP EXIF-90 file, then measure cold tap-to-apply + idempotent warm prewarm hit
+    val prewarm12MpReq = StaticWallpaperRequestData(
+      source = WallpaperSourceData(
+        kind = WallpaperSourceKindData.FILE_PATH,
+        filePath = jpeg12MpExif90Files[5].absolutePath,
+      ),
+      target = WallpaperTargetData.HOME,
+      scaleMode = WallpaperScaleModeData.CENTER_CROP,
+      strategy = WallpaperApplyStrategyData.DIRECT,
+    )
+    assertTrue(engine.prewarm(prewarm12MpReq))
+    results["static_prewarm_12mp_then_apply_cold"] = measureOnce {
+      val res = engine.applyDirect(prewarm12MpReq)
+      assertEquals(OperationStatusData.APPLIED, res.status)
+    }
+    results["static_prewarm_12mp_warm_hit"] = measure(iterations = 20, warmup = 2) {
+      assertTrue(engine.prewarm(prewarm12MpReq))
+    }
+
+    // 4i. Warm / repeat apply of a real MediaStore CONTENT_URI (exercises Os.fstat Fast Path 0)
+    val contentUri = insertBenchMediaStoreImage(
+      jpegExactDisplayFiles[0].readBytes(),
+      "bench_content_uri_warm.jpg",
+    )
+    try {
+      val uri = requireNotNull(contentUri) { "Failed to insert MediaStore benchmark image" }
+      val contentUriReq = StaticWallpaperRequestData(
+        source = WallpaperSourceData(
+          kind = WallpaperSourceKindData.CONTENT_URI,
+          contentUri = uri.toString(),
+        ),
+        target = WallpaperTargetData.HOME,
+        scaleMode = WallpaperScaleModeData.CENTER_CROP,
+        strategy = WallpaperApplyStrategyData.DIRECT,
+      )
+      assertEquals(OperationStatusData.APPLIED, engine.applyDirect(contentUriReq).status)
+      results["static_apply_content_uri_warm"] = measure(iterations = 10, warmup = 1) {
+        val res = engine.applyDirect(contentUriReq)
+        assertEquals(OperationStatusData.APPLIED, res.status)
+      }
+    } finally {
+      if (contentUri != null) {
+        runCatching { context.contentResolver.delete(contentUri, null, null) }
+      }
     }
 
     // 5. Real local HTTPS server benchmarks (download + MediaStore, early non-image reject, URL apply cold/warm)
@@ -805,9 +855,47 @@ class AsyncWallpaperBenchmarkTest {
     }
     sb.append("====================================================================\n")
     Log.i(TAG, sb.toString())
-    Log.i(TAG, "BENCHMARK_SUMMARY_JSON=$json")
     println(sb.toString())
-    println("BENCHMARK_SUMMARY_JSON=$json")
+    val jsonStr = json.toString()
+    val chunkSize = 2800
+    val chunkCount = (jsonStr.length + chunkSize - 1) / chunkSize
+    Log.i(TAG, "BENCHMARK_SUMMARY_JSON_CHUNKS=$chunkCount")
+    println("BENCHMARK_SUMMARY_JSON_CHUNKS=$chunkCount")
+    for (idx in 0 until chunkCount) {
+      val start = idx * chunkSize
+      val end = minOf(start + chunkSize, jsonStr.length)
+      val chunk = jsonStr.substring(start, end)
+      Log.i(TAG, "BENCHMARK_SUMMARY_JSON_CHUNK_$idx=$chunk")
+      println("BENCHMARK_SUMMARY_JSON_CHUNK_$idx=$chunk")
+    }
+    Log.i(TAG, "BENCHMARK_SUMMARY_JSON=$jsonStr")
+    println("BENCHMARK_SUMMARY_JSON=$jsonStr")
+  }
+
+  private fun insertBenchMediaStoreImage(jpegBytes: ByteArray, displayName: String): Uri? {
+    val values = ContentValues().apply {
+      put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+      put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        put(MediaStore.Images.Media.IS_PENDING, 1)
+      }
+    }
+    val resolver = context.contentResolver
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+    return try {
+      resolver.openOutputStream(uri)?.use { out ->
+        out.write(jpegBytes)
+        out.flush()
+      } ?: throw IllegalStateException("Unable to open MediaStore output stream")
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val ready = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+        resolver.update(uri, ready, null, null)
+      }
+      uri
+    } catch (t: Throwable) {
+      runCatching { resolver.delete(uri, null, null) }
+      throw t
+    }
   }
 
   private data class BenchStats(val minUs: Double, val medianUs: Double, val meanUs: Double)

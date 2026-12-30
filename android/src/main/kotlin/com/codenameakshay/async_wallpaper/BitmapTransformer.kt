@@ -8,10 +8,8 @@ import android.graphics.Paint
 import android.graphics.Point
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
-import android.os.Build
 import android.view.Display
 import android.view.Surface
-import android.view.WindowManager
 import androidx.core.graphics.createBitmap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.floor
@@ -357,24 +355,11 @@ object BitmapTransformer {
     }
 
     val display = appContext.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
-    val width: Int
-    val height: Int
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      val bounds = appContext.getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
-      if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
-        width = bounds.width()
-        height = bounds.height()
-      } else {
-        val size = Point()
-        if (display != null) {
-          @Suppress("DEPRECATION")
-          display.getRealSize(size)
-        } else {
-          size.set(metricsWidth, metricsHeight)
-        }
-        width = size.x
-        height = size.y
-      }
+    val mode = display?.mode
+    val computed = if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+      // Display.Mode.physicalWidth/physicalHeight are always in the display's natural orientation,
+      // and avoid calling WindowManager on applicationContext (StrictMode IncorrectContextUseViolation).
+      BitmapTransformMath.wallpaperCanvasSize(mode.physicalWidth, mode.physicalHeight, rotated = false)
     } else {
       val size = Point()
       if (display != null) {
@@ -383,11 +368,9 @@ object BitmapTransformer {
       } else {
         size.set(metricsWidth, metricsHeight)
       }
-      width = size.x
-      height = size.y
+      val rotated = display?.rotation == Surface.ROTATION_90 || display?.rotation == Surface.ROTATION_270
+      BitmapTransformMath.wallpaperCanvasSize(size.x, size.y, rotated)
     }
-    val rotated = display?.rotation == Surface.ROTATION_90 || display?.rotation == Surface.ROTATION_270
-    val computed = BitmapTransformMath.wallpaperCanvasSize(width, height, rotated)
     cachedCanvasSize = CachedCanvasSize(orientation, metricsWidth, metricsHeight, computed)
     return computed
   }

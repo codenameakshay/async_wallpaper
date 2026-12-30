@@ -137,16 +137,57 @@ object ShaderProgramValidator {
     }
 
     val textureCount = request.textures.size
+    // Fast L1 cache (bounded by count and total char budget) avoids SHA-256 on hot repeat validates.
+    synchronized(shaderL1CacheLock) {
+      val l1Entries = shaderL1Cache
+      for (i in 0 until l1Entries.size) {
+        val entry = l1Entries[i]
+        if (entry.textureCount == textureCount &&
+          (entry.shader === shader || (entry.shader.length == shader.length && entry.shader == shader))
+        ) {
+          return entry.result
+        }
+      }
+    }
+
     val cacheKey = ShaderBodyCacheKey(sha256Hex(shader), shader.length, textureCount)
     synchronized(shaderBodyCacheLock) {
       shaderBodyCache[cacheKey]
-    }?.let { return it }
+    }?.let { cached ->
+      putShaderL1(shader, textureCount, cached)
+      return cached
+    }
 
     val result = validateShaderBody(shader, textureCount)
     synchronized(shaderBodyCacheLock) {
       shaderBodyCache[cacheKey] = result
     }
+    putShaderL1(shader, textureCount, result)
     return result
+  }
+
+  private fun putShaderL1(shader: String, textureCount: Int, result: Result) {
+    if (shader.length > SHADER_L1_MAX_TOTAL_CHARS) return
+    synchronized(shaderL1CacheLock) {
+      var i = 0
+      while (i < shaderL1Cache.size) {
+        val existing = shaderL1Cache[i]
+        if (existing.textureCount == textureCount && existing.shader == shader) {
+          shaderL1TotalChars -= existing.shader.length
+          shaderL1Cache.removeAt(i)
+          break
+        }
+        i += 1
+      }
+      while (shaderL1Cache.isNotEmpty() &&
+        (shaderL1Cache.size >= SHADER_L1_MAX_ENTRIES || shaderL1TotalChars + shader.length > SHADER_L1_MAX_TOTAL_CHARS)
+      ) {
+        val evicted = shaderL1Cache.removeAt(0)
+        shaderL1TotalChars -= evicted.shader.length
+      }
+      shaderL1Cache.add(ShaderL1Entry(shader, textureCount, result))
+      shaderL1TotalChars += shader.length
+    }
   }
 
   private fun validateShaderBody(shader: String, suppliedTextureCount: Int): Result {
@@ -420,7 +461,16 @@ object ShaderProgramValidator {
             )
           }
         }
-        "define", "if", "ifdef", "ifndef", "elif", "else", "endif" -> Unit
+        "define" -> {
+          val body = extractDefineBody(arguments)
+          if (body.isNotEmpty() && containsForbiddenDefineToken(body)) {
+            return error(
+              ErrorCode.SHADER_FORBIDDEN_CONSTRUCT,
+              "Preprocessor #define macros cannot introduce loops or forbidden control-flow tokens.",
+            )
+          }
+        }
+        "if", "ifdef", "ifndef", "elif", "else", "endif" -> Unit
         else -> {
           return error(
             ErrorCode.SHADER_DIRECTIVE_UNSUPPORTED,
@@ -432,9 +482,62 @@ object ShaderProgramValidator {
     return null
   }
 
+  /** Extracts the replacement body after `#define NAME` or `#define NAME(args...)`. */
+  private fun extractDefineBody(arguments: String): String {
+    var i = 0
+    val len = arguments.length
+    while (i < len && isWordChar(arguments[i])) {
+      i += 1
+    }
+    if (i < len && arguments[i] == '(') {
+      val close = findMatchingParenthesis(arguments, i) ?: return arguments
+      i = close + 1
+    }
+    return arguments.substring(i).trim()
+  }
+
+  private fun containsForbiddenDefineToken(body: String): Boolean {
+    val len = body.length
+    var i = 0
+    while (i < len) {
+      val ch = body[i]
+      if (!isWordChar(ch)) {
+        i += 1
+        continue
+      }
+      val start = i
+      i += 1
+      while (i < len && isWordChar(body[i])) {
+        i += 1
+      }
+      val tokenLen = i - start
+      if (matchesToken(body, start, tokenLen, "for") ||
+        matchesToken(body, start, tokenLen, "while") ||
+        matchesToken(body, start, tokenLen, "do") ||
+        matchesToken(body, start, tokenLen, "goto") ||
+        matchesToken(body, start, tokenLen, "discard")
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
   private fun validateLoops(source: String): ValidationError? {
+    // Active enclosing loops (endIndexExclusive, cumulativeIterationProduct) for nested product bounds.
+    val activeLoops = ArrayList<Pair<Int, Long>>()
+
     FOR_LOOP_START.findAll(source).forEach { start ->
-      val openingParenthesis = source.indexOf('(', start.range.first)
+      val loopStartPos = start.range.first
+      var pruneIdx = activeLoops.size - 1
+      while (pruneIdx >= 0) {
+        if (activeLoops[pruneIdx].first <= loopStartPos) {
+          activeLoops.removeAt(pruneIdx)
+        }
+        pruneIdx -= 1
+      }
+
+      val openingParenthesis = source.indexOf('(', loopStartPos)
       val closingParenthesis = findMatchingParenthesis(source, openingParenthesis)
         ?: return error(
           ErrorCode.SHADER_DYNAMIC_LOOP,
@@ -447,6 +550,7 @@ object ShaderProgramValidator {
           "Only simple integer for loops with static bounds are supported.",
         )
 
+      val counterName = parsed.groupValues[1]
       val initial = parsed.groupValues[2].toLongOrNull()
         ?: return error(ErrorCode.SHADER_DYNAMIC_LOOP, "For-loop initial value must be an integer literal.")
       val comparison = parsed.groupValues[3]
@@ -472,6 +576,14 @@ object ShaderProgramValidator {
           "For loops may execute at most $MAX_STATIC_LOOP_ITERATIONS iterations.",
         )
       }
+      val enclosingProduct = if (activeLoops.isEmpty()) 1L else activeLoops[activeLoops.size - 1].second
+      val combinedIterations = enclosingProduct * iterations
+      if (combinedIterations > MAX_STATIC_LOOP_ITERATIONS) {
+        return error(
+          ErrorCode.SHADER_LOOP_LIMIT_EXCEEDED,
+          "Nested for loops may execute at most $MAX_STATIC_LOOP_ITERATIONS total iterations.",
+        )
+      }
       if (iterations > 0L) {
         val lastValue = initial + (iterations - 1L) * step
         val valueAfterUpdate = lastValue + step
@@ -484,8 +596,97 @@ object ShaderProgramValidator {
           )
         }
       }
+
+      val bodyRange = findLoopBodyRange(source, closingParenthesis + 1)
+      if (bodyRange != null) {
+        if (bodyMutatesCounter(source, bodyRange.first, bodyRange.second, counterName)) {
+          return error(
+            ErrorCode.SHADER_DYNAMIC_LOOP,
+            "For-loop counter $counterName must not be reassigned inside the loop body.",
+          )
+        }
+        activeLoops.add(bodyRange.second to combinedIterations)
+      }
     }
     return null
+  }
+
+  private fun findLoopBodyRange(source: String, startFrom: Int): Pair<Int, Int>? {
+    val len = source.length
+    var i = startFrom
+    while (i < len && source[i].isWhitespace()) {
+      i += 1
+    }
+    if (i >= len) return null
+    if (source[i] == '{') {
+      var depth = 0
+      var j = i
+      while (j < len) {
+        when (source[j]) {
+          '{' -> depth += 1
+          '}' -> {
+            depth -= 1
+            if (depth == 0) {
+              return (i + 1) to j
+            }
+          }
+        }
+        j += 1
+      }
+      return null
+    }
+    // Single-statement loop body terminated by ';'.
+    val semi = source.indexOf(';', i)
+    return if (semi >= i) i to (semi + 1) else null
+  }
+
+  private fun bodyMutatesCounter(source: String, start: Int, end: Int, counterName: String): Boolean {
+    val nameLen = counterName.length
+    var i = start
+    while (i < end) {
+      val ch = source[i]
+      if (!isWordChar(ch)) {
+        i += 1
+        continue
+      }
+      val tokenStart = i
+      i += 1
+      while (i < end && isWordChar(source[i])) {
+        i += 1
+      }
+      val tokenLen = i - tokenStart
+      if (tokenLen != nameLen || !source.regionMatches(tokenStart, counterName, 0, nameLen)) {
+        continue
+      }
+      // Check prefix ++ / -- immediately before tokenStart (skipping whitespace).
+      var prev = tokenStart - 1
+      while (prev >= start && source[prev].isWhitespace()) {
+        prev -= 1
+      }
+      if (prev >= start + 1 &&
+        ((source[prev] == '+' && source[prev - 1] == '+') || (source[prev] == '-' && source[prev - 1] == '-'))
+      ) {
+        return true
+      }
+      // Check postfix ++, --, =, +=, -=, *=, /=, %= after token end (skipping whitespace).
+      var next = i
+      while (next < end && source[next].isWhitespace()) {
+        next += 1
+      }
+      if (next >= end) continue
+      val op = source[next]
+      if (op == '=') {
+        // Distinguish assignment `=` from comparison `==`.
+        if (next + 1 >= end || source[next + 1] != '=') {
+          return true
+        }
+      } else if ((op == '+' || op == '-') && next + 1 < end && (source[next + 1] == op || source[next + 1] == '=')) {
+        return true
+      } else if ((op == '*' || op == '/' || op == '%') && next + 1 < end && source[next + 1] == '=') {
+        return true
+      }
+    }
+    return false
   }
 
   private fun validateUniforms(source: String, suppliedTextureCount: Int): ValidationError? {
@@ -736,14 +937,29 @@ object ShaderProgramValidator {
     "u_tilt" to "vec2",
   )
 
+  private class ShaderL1Entry(
+    val shader: String,
+    val textureCount: Int,
+    val result: Result,
+  )
+
   private data class ShaderBodyCacheKey(
     val shaderSha256: String,
     val shaderLength: Int,
     val textureCount: Int,
   )
 
+  private const val SHADER_L1_MAX_ENTRIES = 8
+  private const val SHADER_L1_MAX_TOTAL_CHARS = 128 * 1024
+  private val shaderL1CacheLock = Any()
+  private val shaderL1Cache = ArrayList<ShaderL1Entry>(SHADER_L1_MAX_ENTRIES)
+  private var shaderL1TotalChars = 0
+
   private val HEX_CHARS = "0123456789abcdef".toCharArray()
-  private val threadLocalSha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+  // API 24-compatible ThreadLocal (ThreadLocal.withInitial requires API 26).
+  private val threadLocalSha256 = object : ThreadLocal<MessageDigest>() {
+    override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+  }
 
   private const val SHADER_BODY_CACHE_MAX_ENTRIES = 64
   private val shaderBodyCacheLock = Any()

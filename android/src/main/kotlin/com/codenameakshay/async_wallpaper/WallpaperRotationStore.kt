@@ -62,20 +62,20 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
     return committed
   }
 
-  fun getConfig(): StoredWallpaperRotationConfig? {
+  fun getConfig(): StoredWallpaperRotationConfig? = runCatching {
     if (!isRunning()) {
-      return null
+      return@runCatching null
     }
-    val localSourcesRaw = prefs.getString(KEY_LOCAL_SOURCES, null) ?: return null
+    val localSourcesRaw = prefs.getString(KEY_LOCAL_SOURCES, null) ?: return@runCatching null
     val generation = getGeneration()
     val cache = storeCacheFor(prefs)
     val cachedConfig = cache.config
     if (cachedConfig != null && cachedConfig.generation == generation && cachedConfig.rawSources == localSourcesRaw) {
-      return cachedConfig.config
+      return@runCatching cachedConfig.config
     }
     val localSources = parseLocalSources(localSourcesRaw)
     if (localSources.isEmpty()) {
-      return null
+      return@runCatching null
     }
     val loaded = StoredWallpaperRotationConfig(
       localSources = localSources,
@@ -90,8 +90,8 @@ internal class WallpaperRotationStore(private val prefs: SharedPreferences) {
       orderType = prefs.getInt(KEY_ORDER_TYPE, ORDER_TYPE_SEQUENTIAL),
     )
     cache.config = CachedConfig(localSourcesRaw, generation, loaded)
-    return loaded
-  }
+    loaded
+  }.getOrNull()
 
   fun isRunning(): Boolean =
     runCatching { prefs.getBoolean(KEY_IS_RUNNING, false) }.getOrDefault(false)

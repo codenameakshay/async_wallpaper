@@ -4,9 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Rect
+import android.media.ExifInterface
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -18,6 +20,8 @@ import android.opengl.GLUtils
 import android.os.Build
 import android.view.Surface
 import androidx.core.graphics.scale
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -29,6 +33,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.zip.CRC32
 import kotlin.math.max
 import kotlin.math.min
 
@@ -564,36 +569,27 @@ class GlRenderer(
   private fun tryLoadProgramBinary(cacheFile: File): Int? {
     if (!cacheFile.isFile) return null
     val size = cacheFile.length()
-    if (size <= 8L || size > MAX_PROGRAM_BINARY_BYTES) {
+    if (size <= PROGRAM_BINARY_HEADER_BYTES || size > MAX_PROGRAM_BINARY_BYTES + PROGRAM_BINARY_HEADER_BYTES) {
       cacheFile.delete()
       return null
     }
     var loadedProgram = 0
     return try {
-      val format: Int
-      val binary: ByteArray
-      DataInputStream(FileInputStream(cacheFile).buffered()).use { input ->
-        if (input.readInt() != PROGRAM_BINARY_MAGIC) {
-          cacheFile.delete()
-          return null
-        }
-        format = input.readInt()
-        val len = input.readInt()
-        if (len <= 0 || len.toLong() > MAX_PROGRAM_BINARY_BYTES) {
-          cacheFile.delete()
-          return null
-        }
-        binary = ByteArray(len)
-        input.readFully(binary)
+      val envelope = FileInputStream(cacheFile).use { input ->
+        decodeProgramBinaryEnvelope(input.readBytes())
+      }
+      if (envelope == null) {
+        cacheFile.delete()
+        return null
       }
       loadedProgram = GLES20.glCreateProgram()
       if (loadedProgram == 0) return null
       clearGlErrors()
-      val direct = ByteBuffer.allocateDirect(binary.size).apply {
-        put(binary)
+      val direct = ByteBuffer.allocateDirect(envelope.binary.size).apply {
+        put(envelope.binary)
         position(0)
       }
-      GLES30.glProgramBinary(loadedProgram, format, direct, binary.size)
+      GLES30.glProgramBinary(loadedProgram, envelope.format, direct, envelope.binary.size)
       val linkStatus = IntArray(1)
       GLES20.glGetProgramiv(loadedProgram, GLES20.GL_LINK_STATUS, linkStatus, 0)
       val glError = GLES20.glGetError()
@@ -635,13 +631,14 @@ class GlRenderer(
       direct.get(bytes, 0, writtenLen)
       val parent = cacheFile.parentFile ?: return
       if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) return
-      val temp = File(parent, ".tmp-${UUID.randomUUID()}.bin")
+      // Use `.part` suffix so trimProgramBinaryCache (filtering `.bin`) never deletes in-flight temps.
+      val temp = File(parent, ".tmp-${UUID.randomUUID()}.part")
       try {
-        DataOutputStream(FileOutputStream(temp).buffered()).use { out ->
-          out.writeInt(PROGRAM_BINARY_MAGIC)
-          out.writeInt(formatOut[0])
-          out.writeInt(writtenLen)
-          out.write(bytes)
+        val encoded = encodeProgramBinaryEnvelope(formatOut[0], bytes)
+        FileOutputStream(temp).use { fos ->
+          fos.write(encoded)
+          fos.flush()
+          fos.channel.force(false)
         }
         if (!temp.renameTo(cacheFile)) {
           temp.delete()
@@ -655,7 +652,9 @@ class GlRenderer(
   }
 
   private fun trimProgramBinaryCache(cacheDir: File) {
-    val files = cacheDir.listFiles { file -> file.isFile && file.name.endsWith(".bin") } ?: return
+    val files = cacheDir.listFiles { file ->
+      file.isFile && !file.name.startsWith(".tmp-") && file.name.endsWith(".bin")
+    } ?: return
     if (files.size <= MAX_PROGRAM_BINARY_CACHE_ENTRIES) return
     files.sortBy { it.lastModified() }
     val excess = files.size - MAX_PROGRAM_BINARY_CACHE_ENTRIES
@@ -886,6 +885,32 @@ class GlRenderer(
       return decodeTextureFile(source.path)
     }
     val bytes = readTextureBytes(source)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val decoded = runCatching {
+        val maximumDimension = min(ShaderProgramValidator.MAX_TEXTURE_DIMENSION, maxTextureSize)
+        val imageSource = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+        ImageDecoder.decodeBitmap(imageSource) { decoder, info, _ ->
+          decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+          decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+          val srcW = info.size.width
+          val srcH = info.size.height
+          if (srcW > 0 && srcH > 0) {
+            val scale = BitmapTransformMath.scaleToFit(
+              srcW,
+              srcH,
+              maximumDimension,
+              ShaderProgramValidator.MAX_TEXTURE_PIXELS,
+            )
+            if (scale < 1.0) {
+              decoder.setTargetSize(max(1, (srcW * scale).toInt()), max(1, (srcH * scale).toInt()))
+            }
+          }
+        }
+      }.getOrNull()
+      if (decoded != null && decoded.width > 0 && decoded.height > 0) {
+        return scaleToTextureLimit(decoded)
+      }
+    }
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
@@ -905,7 +930,8 @@ class GlRenderer(
       decoded.recycle()
       throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture image has invalid dimensions.")
     }
-    return scaleToTextureLimit(decoded)
+    val oriented = applyExifOrientation(decoded, readExifOrientation(bytes))
+    return scaleToTextureLimit(oriented)
   }
 
   @Throws(TextureLoadException::class)
@@ -924,14 +950,14 @@ class GlRenderer(
     if (length <= 0L) {
       throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture source is not a decodable image.")
     }
-    // Single-pass decode + exact resize via ImageDecoder on API 28+ avoids allocating an
-    // intermediate full-size bitmap before scaleToTextureLimit().
+    // Single-pass decode + exact resize + sRGB normalization via ImageDecoder on API 28+.
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
       val decoded = runCatching {
         val maximumDimension = min(ShaderProgramValidator.MAX_TEXTURE_DIMENSION, maxTextureSize)
         val source = ImageDecoder.createSource(file)
         ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
           decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+          decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
           val srcW = info.size.width
           val srcH = info.size.height
           if (srcW > 0 && srcH > 0) {
@@ -968,7 +994,50 @@ class GlRenderer(
       decoded.recycle()
       throw TextureLoadException(ERROR_TEXTURE_DECODE_FAILED, "Texture image has invalid dimensions.")
     }
-    return scaleToTextureLimit(decoded)
+    val oriented = applyExifOrientation(decoded, readExifOrientation(path))
+    return scaleToTextureLimit(oriented)
+  }
+
+  private fun readExifOrientation(path: String): Int = runCatching {
+    ExifInterface(path).getAttributeInt(
+      ExifInterface.TAG_ORIENTATION,
+      ExifInterface.ORIENTATION_NORMAL,
+    )
+  }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+  private fun readExifOrientation(bytes: ByteArray): Int = runCatching {
+    ByteArrayInputStream(bytes).use { stream ->
+      ExifInterface(stream).getAttributeInt(
+        ExifInterface.TAG_ORIENTATION,
+        ExifInterface.ORIENTATION_NORMAL,
+      )
+    }
+  }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+  /** Matches API 28+ ImageDecoder EXIF orientation handling on API 24–27 BitmapFactory paths. */
+  private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+    val matrix = Matrix()
+    when (orientation) {
+      ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
+      ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
+      ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
+      ExifInterface.ORIENTATION_TRANSPOSE -> {
+        matrix.setRotate(90f)
+        matrix.postScale(-1f, 1f)
+      }
+      ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
+      ExifInterface.ORIENTATION_TRANSVERSE -> {
+        matrix.setRotate(-90f)
+        matrix.postScale(-1f, 1f)
+      }
+      ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
+      else -> return bitmap
+    }
+    val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    if (rotated !== bitmap) {
+      bitmap.recycle()
+    }
+    return rotated
   }
 
   @Throws(IOException::class, TextureLoadException::class)
@@ -1176,18 +1245,57 @@ class GlRenderer(
 
   internal companion object {
     internal const val POSITION_ATTRIBUTE = "a_position"
+    internal data class ProgramBinaryEnvelope(val format: Int, val binary: ByteArray)
+
     private const val POSITION_COMPONENTS = 2
     private const val VERTEX_COUNT = 4
     private const val MAX_SAMPLE_SIZE = 1 shl 30
     private const val UPLOAD_STRIP_ROWS = 64
     private const val PROGRAM_BINARY_CACHE_DIR = "aw_gl_program_cache"
-    private const val PROGRAM_BINARY_MAGIC = 0x41574731 // "AWG1"
+    private const val PROGRAM_BINARY_MAGIC = 0x41574732 // "AWG2" (with CRC32)
+    private const val PROGRAM_BINARY_HEADER_BYTES = 16L
     private const val MAX_PROGRAM_BINARY_BYTES = 2L * 1024L * 1024L
     private const val MAX_PROGRAM_BINARY_CACHE_ENTRIES = 32
     internal const val MAX_GL_LOG_CHARS = 1024
 
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
-    private val threadLocalSha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+    // API 24-compatible ThreadLocal (ThreadLocal.withInitial requires API 26).
+    private val threadLocalSha256 = object : ThreadLocal<MessageDigest>() {
+      override fun initialValue(): MessageDigest = MessageDigest.getInstance("SHA-256")
+    }
+
+    internal fun encodeProgramBinaryEnvelope(format: Int, binary: ByteArray): ByteArray {
+      val crc = CRC32().apply { update(binary) }.value.toInt()
+      val out = ByteArrayOutputStream(binary.size + 16)
+      DataOutputStream(out).use { data ->
+        data.writeInt(PROGRAM_BINARY_MAGIC)
+        data.writeInt(format)
+        data.writeInt(binary.size)
+        data.writeInt(crc)
+        data.write(binary)
+      }
+      return out.toByteArray()
+    }
+
+    internal fun decodeProgramBinaryEnvelope(raw: ByteArray): ProgramBinaryEnvelope? {
+      if (raw.size <= PROGRAM_BINARY_HEADER_BYTES) return null
+      return runCatching {
+        DataInputStream(ByteArrayInputStream(raw)).use { input ->
+          if (input.readInt() != PROGRAM_BINARY_MAGIC) return@runCatching null
+          val format = input.readInt()
+          val len = input.readInt()
+          val expectedCrc = input.readInt()
+          if (len <= 0 || len.toLong() > MAX_PROGRAM_BINARY_BYTES || len != raw.size - PROGRAM_BINARY_HEADER_BYTES.toInt()) {
+            return@runCatching null
+          }
+          val binary = ByteArray(len)
+          input.readFully(binary)
+          val actualCrc = CRC32().apply { update(binary) }.value.toInt()
+          if (actualCrc != expectedCrc) return@runCatching null
+          ProgramBinaryEnvelope(format, binary)
+        }
+      }.getOrNull()
+    }
 
     private fun sha256Hex(value: String): String {
       val md = threadLocalSha256.get()!!
@@ -1269,6 +1377,9 @@ internal class ShaderCheckSession {
   private var pbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
   private var vertexShader = 0
   private var lastShaderLog: String? = null
+  @Volatile
+  var driverSignature: String? = null
+    private set
 
   fun check(fragmentShaderSource: String): GlRenderer.Result {
     ensureReady()?.let { failure ->
@@ -1396,6 +1507,10 @@ internal class ShaderCheckSession {
         "The built-in vertex shader could not compile.",
         lastShaderLog,
       )
+    val vendor = GLES20.glGetString(GLES20.GL_VENDOR).orEmpty()
+    val renderer = GLES20.glGetString(GLES20.GL_RENDERER).orEmpty()
+    val version = GLES20.glGetString(GLES20.GL_VERSION).orEmpty()
+    driverSignature = "$vendor|$renderer|$version"
     return null
   }
 

@@ -389,6 +389,11 @@ class PigeonWallpaperClient implements WallpaperClient {
 
   final WallpaperApi _api;
 
+  /// Package-internal accessor so the facade can route additive endpoints
+  /// (such as `prewarmWallpaper`) through the same [WallpaperApi] instance
+  /// without breaking external [WallpaperClient] implementations.
+  WallpaperApi get internalApi => _api;
+
   @override
   Future<WallpaperCapabilities> getCapabilities() {
     return _api.getCapabilities().then(capabilitiesFromData);

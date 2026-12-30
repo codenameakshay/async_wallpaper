@@ -100,7 +100,7 @@ class PigeonApiImpl(
   private val prewarmExecutor: OperationQueue = OperationQueue.fixedPool(
     PREWARM_EXECUTOR_THREADS,
     "AsyncWallpaper-Prewarm",
-    Thread.NORM_PRIORITY - 1,
+    Thread.NORM_PRIORITY,
   )
   private val recoveryExecutor: OperationQueue = OperationQueue.singleWorker(
     "AsyncWallpaper-Recovery",
@@ -177,45 +177,53 @@ class PigeonApiImpl(
       if (WallpaperRotationRequestValidator.validate(config) == null) {
         return@enqueueBoolean false
       }
-      WallpaperRotationCoordinator.withLock {
-        runCatching {
-          val dailySnapshot = DailyScheduleRunner.snapshot(appContext)
-          fun rollbackStart() {
-            rollbackStartedRotation(
-              rollbackRotation = { rollbackFailedRotationStart() },
-              rotationIsRunning = { rotationStore.isRunning() },
-              restoreDailySchedule = {
-                DailyScheduleRunner.restoreAfterFailedRotation(appContext, dailySnapshot)
-              },
-              ensureDailyStopped = { DailyScheduleRunner.stop(appContext) },
-            )
-          }
-          when (rotationEngine.startRotation(config)) {
-            RotationStartResult.STARTED -> {
-              try {
-                reconcileRotationTriggers()
-                check(DailyScheduleRunner.suspendForRotation(appContext)) { "Unable to stop the daily schedule." }
-                DailyScheduleRunner.clearStoppedCache(appContext)
-                true
-              } catch (error: Exception) {
-                // The wallpaper is already applied but the schedules are unknown; report failure and
-                // tear the rotation down rather than leaving a half-armed trigger set.
-                Log.e(TAG, "Rotation started but trigger reconciliation failed", error)
+      // Stage downloads/decodes outside WallpaperRotationCoordinator.withLock so concurrent
+      // daily schedule alarms and status checks never stall behind multi-second network I/O.
+      val staged = runCatching { rotationEngine.stageRotation(config) }.getOrElse {
+        Log.e(TAG, "startWallpaperRotation staging failed", it)
+        null
+      } ?: return@enqueueBoolean false
+      staged.use { prepared ->
+        WallpaperRotationCoordinator.withLock {
+          runCatching {
+            val dailySnapshot = DailyScheduleRunner.snapshot(appContext)
+            fun rollbackStart() {
+              rollbackStartedRotation(
+                rollbackRotation = { rollbackFailedRotationStart() },
+                rotationIsRunning = { rotationStore.isRunning() },
+                restoreDailySchedule = {
+                  DailyScheduleRunner.restoreAfterFailedRotation(appContext, dailySnapshot)
+                },
+                ensureDailyStopped = { DailyScheduleRunner.stop(appContext) },
+              )
+            }
+            when (rotationEngine.commitStagedRotation(prepared)) {
+              RotationStartResult.STARTED -> {
+                try {
+                  reconcileRotationTriggers()
+                  check(DailyScheduleRunner.suspendForRotation(appContext)) { "Unable to stop the daily schedule." }
+                  DailyScheduleRunner.clearStoppedCache(appContext)
+                  true
+                } catch (error: Exception) {
+                  // The wallpaper is already applied but the schedules are unknown; report failure and
+                  // tear the rotation down rather than leaving a half-armed trigger set.
+                  Log.e(TAG, "Rotation started but trigger reconciliation failed", error)
+                  rollbackStart()
+                  false
+                }
+              }
+              // Only a start that already persisted a new configuration may roll back, so a rejected
+              // request cannot stop a rotation that is still running.
+              RotationStartResult.FAILED_AFTER_SAVE -> {
                 rollbackStart()
                 false
               }
+              RotationStartResult.REJECTED -> false
             }
-            // Only a start that already persisted a new configuration may roll back, so a rejected
-            // request cannot stop a rotation that is still running.
-            RotationStartResult.FAILED_AFTER_SAVE -> {
-              rollbackStart()
-              false
-            }
-            RotationStartResult.REJECTED -> false
+          }.getOrElse {
+            Log.e(TAG, "startWallpaperRotation failed", it)
+            false
           }
-        }.getOrElse {
-          Log.e(TAG, "startWallpaperRotation failed", it)
-          false
         }
       }
     }

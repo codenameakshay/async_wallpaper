@@ -16,7 +16,7 @@ internal class DailyScheduleWorker(context: Context, parameters: WorkerParameter
     val result = try {
       DailyScheduleRunner.applyCurrent(applicationContext, force = true)
     } catch (_: Exception) {
-      return@withContext Result.retry()
+      return@withContext if (runAttemptCount < MAX_TRANSIENT_RETRIES) Result.retry() else Result.failure()
     }
     val lastError = DailyScheduleStore(applicationContext).getLastError()
     if (shouldRetryDailyScheduleResult(result, lastError, runAttemptCount)) {

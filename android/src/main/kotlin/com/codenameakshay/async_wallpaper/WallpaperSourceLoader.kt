@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -14,6 +15,7 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.system.Os
+import android.system.OsConstants
 import androidx.annotation.RequiresApi
 import androidx.core.graphics.createBitmap
 import androidx.core.net.toUri
@@ -27,6 +29,7 @@ import java.io.InputStream
 import java.net.URI
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.HttpsURLConnection
 import kotlin.math.roundToInt
 
@@ -98,7 +101,21 @@ class WallpaperSourceLoader(
       val fromCache: Boolean,
     ) : ResolvedUrlPayload()
 
-    class TempFile(val file: File) : ResolvedUrlPayload()
+    class TempFile(val file: File) : ResolvedUrlPayload() {
+      private val refCount = AtomicInteger(1)
+
+      internal fun addFollowers(count: Int) {
+        if (count > 0) {
+          refCount.addAndGet(count)
+        }
+      }
+
+      internal fun release() {
+        if (refCount.decrementAndGet() <= 0) {
+          file.delete()
+        }
+      }
+    }
   }
 
   /**
@@ -165,7 +182,19 @@ class WallpaperSourceLoader(
         )
       }
     }
-    return WallpaperFastCache.coalesceUrlFetch(cacheKey) {
+    return WallpaperFastCache.coalesceUrlFetch(
+      key = cacheKey,
+      onShare = { payload, followerCount ->
+        if (payload is ResolvedUrlPayload.TempFile) {
+          payload.addFollowers(followerCount)
+        }
+      },
+      onRelease = { payload ->
+        if (payload is ResolvedUrlPayload.TempFile) {
+          payload.release()
+        }
+      },
+    ) {
       // Re-check cache in case an earlier coalesced fetch just populated it.
       WallpaperFastCache.getUrl(appContext, cacheKey)?.let { cached ->
         if (cached.bytes.size.toLong() <= limits.maxEncodedBytes &&
@@ -184,8 +213,10 @@ class WallpaperSourceLoader(
           )
         }
       }
-      val staleCandidate = WallpaperFastCache.getUrlForRevalidation(appContext, cacheKey)
-      when (val payload = fetchNetworkPayload(uri, staleCandidate)) {
+      // Header-only metadata read avoids loading/CRCing up to 32 MiB from disk before knowing
+      // whether the server will return 304 Not Modified.
+      val staleMeta = WallpaperFastCache.getUrlMetadataForRevalidation(appContext, cacheKey)
+      when (val payload = fetchNetworkPayload(uri, staleMeta)) {
         is NetworkPayload.InMemory -> {
           val fp = payload.precomputedFingerprint ?: WallpaperFastCache.bytesFingerprint(payload.bytes)
           ResolvedUrlPayload.InMemory(
@@ -240,7 +271,7 @@ class WallpaperSourceLoader(
           decodeFileLegacy(payload.file, targetWidth, targetHeight, scaleMode)
         }
       } finally {
-        payload.file.delete()
+        payload.release()
       }
     }
   }
@@ -299,19 +330,44 @@ class WallpaperSourceLoader(
       WallpaperSourceKindData.CONTENT_URI -> {
         val value = requiredValue(source.contentUri, "content URI")
         val uri = validateContentUri(value)
-        decodeContentUriWithImageDecoder(uri, targetWidth, targetHeight, scaleMode)
+        decodeContentUriWithImageDecoder(uri, null, targetWidth, targetHeight, scaleMode)
       }
+    }
+  }
+
+  /**
+   * Decodes a `CONTENT_URI` reusing an already-opened [afd] (ownership transfers to this method,
+   * which always closes [afd] unless [ImageDecoder] takes ownership on API 29+).
+   */
+  @Throws(WallpaperSourceException::class)
+  internal fun decodeContentUriFromDescriptor(
+    uri: Uri,
+    afd: AssetFileDescriptor,
+    targetWidth: Int,
+    targetHeight: Int,
+    scaleMode: WallpaperScaleModeData?,
+  ): LoadedImage {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      return decodeContentUriWithImageDecoder(uri, afd, targetWidth, targetHeight, scaleMode)
+    }
+    runCatching { afd.close() }
+    val snapshotFile = materializeSnapshot(contentUriInputSource(uri))
+    return try {
+      decodeFileLegacy(snapshotFile, targetWidth, targetHeight, scaleMode)
+    } finally {
+      snapshotFile.delete()
     }
   }
 
   @RequiresApi(Build.VERSION_CODES.P)
   private fun decodeContentUriWithImageDecoder(
     uri: Uri,
+    existingAfd: AssetFileDescriptor?,
     targetWidth: Int,
     targetHeight: Int,
     scaleMode: WallpaperScaleModeData?,
   ): LoadedImage {
-    val afd = openContentUriDescriptorOrNull(uri)
+    val afd = existingAfd ?: openContentUriDescriptorOrNull(uri)
     if (afd != null) {
       val knownLength = descriptorLength(afd)
       if (knownLength > limits.maxEncodedBytes) {
@@ -320,31 +376,39 @@ class WallpaperSourceLoader(
       }
       if (knownLength in 1L..limits.maxEncodedBytes) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-          // Single-open fast path on API 29+: hand the already-opened AssetFileDescriptor to
-          // ImageDecoder without opening the ContentProvider a second time.
-          var consumedByDecoder = false
-          try {
-            return decodeWithImageDecoder(
-              ImageDecoder.createSource {
-                consumedByDecoder = true
-                afd
-              },
-              targetWidth,
-              targetHeight,
-              scaleMode,
-            )
-          } catch (error: WallpaperSourceException) {
-            if (!consumedByDecoder) {
-              runCatching { afd.close() }
-            }
-            if (error.code != ERROR_SOURCE_UNAVAILABLE) {
+          // Single-open fast path on API 29+: rewind if needed and hand the already-opened
+          // AssetFileDescriptor to ImageDecoder without opening the ContentProvider a second time.
+          val rewound = runCatching {
+            Os.lseek(afd.fileDescriptor, afd.startOffset, OsConstants.SEEK_SET)
+            true
+          }.getOrDefault(false)
+          if (rewound) {
+            var consumedByDecoder = false
+            try {
+              return decodeWithImageDecoder(
+                ImageDecoder.createSource {
+                  consumedByDecoder = true
+                  afd
+                },
+                targetWidth,
+                targetHeight,
+                scaleMode,
+              )
+            } catch (error: WallpaperSourceException) {
+              if (!consumedByDecoder) {
+                runCatching { afd.close() }
+              }
+              if (error.code != ERROR_SOURCE_UNAVAILABLE) {
+                throw error
+              }
+            } catch (error: Throwable) {
+              if (!consumedByDecoder) {
+                runCatching { afd.close() }
+              }
               throw error
             }
-          } catch (error: Throwable) {
-            if (!consumedByDecoder) {
-              runCatching { afd.close() }
-            }
-            throw error
+          } else {
+            runCatching { afd.close() }
           }
         } else {
           runCatching { afd.close() }
@@ -407,6 +471,9 @@ class WallpaperSourceLoader(
         detectedMimeType = mimeType.takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         decoder.isMutableRequired = false
+        // Clamp HDR/F16 wide-gamut sources to 8-bit sRGB to halve peak decode memory while
+        // keeping full ARGB_8888 wallpaper quality.
+        decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
         configureImageDecoderTarget(decoder, srcWidth, srcHeight, targetWidth, targetHeight, scaleMode)
       }
     } catch (error: WallpaperSourceException) {
@@ -843,15 +910,16 @@ class WallpaperSourceLoader(
     matrix.postScale(scaleX, scaleY)
     matrix.postTranslate(spec.destinationRect.left.toFloat(), spec.destinationRect.top.toFloat())
 
+    val hasAlpha = decoded.hasAlpha()
     val output = createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-    output.setHasAlpha(false)
+    output.setHasAlpha(hasAlpha)
     val canvas = Canvas(output)
-    val coversOutput = !decoded.hasAlpha() &&
+    val coversOutput = !hasAlpha &&
       spec.destinationRect.left <= 0 &&
       spec.destinationRect.top <= 0 &&
       spec.destinationRect.right >= targetWidth &&
       spec.destinationRect.bottom >= targetHeight
-    if (!coversOutput) {
+    if (!hasAlpha && !coversOutput) {
       canvas.drawColor(Color.BLACK)
     }
     canvas.clipRect(
@@ -923,7 +991,7 @@ class WallpaperSourceLoader(
     return value
   }
 
-  private fun validateContentUri(value: String): Uri {
+  internal fun validateContentUri(value: String): Uri {
     val uri = value.toUri()
     if (!uri.scheme.equals(CONTENT_SCHEME, ignoreCase = true) || uri.authority.isNullOrBlank()) {
       throw invalidSource("Wallpaper content sources must use a content URI.")
@@ -1072,25 +1140,26 @@ class WallpaperSourceLoader(
 
   private fun fetchNetworkPayload(
     initialUri: URI,
-    revalidationCandidate: WallpaperFastCache.CachedUrlEntry? = null,
+    initialRevalidation: WallpaperFastCache.UrlRevalidationMetadata? = null,
   ): NetworkPayload {
     var currentUri = initialUri
+    var revalidation = initialRevalidation
     var redirectCount = 0
     var retryCount = 0
     while (true) {
       val connection = createHttpsConnection(
         uri = currentUri,
-        revalidation = if (redirectCount == 0) revalidationCandidate else null,
+        revalidation = if (redirectCount == 0) revalidation else null,
       )
       try {
         val status = connection.responseCode
-        if (status == HTTP_NOT_MODIFIED && redirectCount == 0 && revalidationCandidate != null) {
+        if (status == HTTP_NOT_MODIFIED && redirectCount == 0 && revalidation != null) {
           val cacheControl = connection.getHeaderField(HTTP_CACHE_CONTROL_HEADER)
           val expiresHeader = connection.getHeaderField(HTTP_EXPIRES_HEADER)
           val ageHeader = connection.getHeaderField(HTTP_AGE_HEADER)
-          val newEtag = connection.getHeaderField(HttpTransferPolicy.HEADER_ETAG) ?: revalidationCandidate.etag
+          val newEtag = connection.getHeaderField(HttpTransferPolicy.HEADER_ETAG) ?: revalidation.etag
           val newLastModified = connection.getHeaderField(HttpTransferPolicy.HEADER_LAST_MODIFIED)
-            ?: revalidationCandidate.lastModified
+            ?: revalidation.lastModified
           val noStore = WallpaperFastCache.isNoStore(cacheControl)
           val newExpiry = WallpaperFastCache.parseFreshnessExpiryEpochMs(
             cacheControl = cacheControl,
@@ -1098,27 +1167,35 @@ class WallpaperSourceLoader(
             ageHeader = ageHeader,
           )
           drainAndCloseForKeepAlive(connection)
-          if (!noStore && (newExpiry > 0L || !newEtag.isNullOrBlank() || !newLastModified.isNullOrBlank())) {
-            WallpaperFastCache.putUrl(
+
+          val cacheKey = initialUri.toString()
+          val cachedEntry = WallpaperFastCache.getUrlForRevalidation(appContext, cacheKey)
+          if (cachedEntry == null) {
+            // Entry was evicted concurrently before 304 arrived; re-issue unconditional GET once.
+            revalidation = null
+            continue
+          }
+          if (noStore) {
+            // Server explicitly forbade caching on 304: evict stale validator entry from RAM + disk.
+            WallpaperFastCache.removeUrl(appContext, cacheKey)
+          } else if (newExpiry > 0L || !newEtag.isNullOrBlank() || !newLastModified.isNullOrBlank()) {
+            WallpaperFastCache.refreshUrlAfter304(
               context = appContext,
-              url = initialUri.toString(),
-              bytes = revalidationCandidate.bytes,
-              contentType = revalidationCandidate.contentType,
-              expiresAtEpochMs = newExpiry,
-              etag = newEtag,
-              lastModified = newLastModified,
-              contentFingerprint = revalidationCandidate.contentFingerprint,
-              noStore = false,
+              url = cacheKey,
+              existing = cachedEntry,
+              newExpiresAtEpochMs = newExpiry,
+              newEtag = newEtag,
+              newLastModified = newLastModified,
             )
           }
           return NetworkPayload.InMemory(
-            bytes = revalidationCandidate.bytes,
-            contentType = revalidationCandidate.contentType,
+            bytes = cachedEntry.bytes,
+            contentType = cachedEntry.contentType,
             expiresAtEpochMs = newExpiry,
             etag = newEtag,
             lastModified = newLastModified,
             noStore = noStore,
-            precomputedFingerprint = revalidationCandidate.contentFingerprint,
+            precomputedFingerprint = cachedEntry.contentFingerprint,
             revalidatedFromCache = true,
           )
         }
@@ -1377,7 +1454,7 @@ class WallpaperSourceLoader(
 
   private fun createHttpsConnection(
     uri: URI,
-    revalidation: WallpaperFastCache.CachedUrlEntry? = null,
+    revalidation: WallpaperFastCache.UrlRevalidationMetadata? = null,
   ): HttpsURLConnection {
     val connection = try {
       uri.toURL().openConnection()

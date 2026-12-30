@@ -41,11 +41,17 @@ internal class WallpaperBootReceiver : BroadcastReceiver() {
     private const val TAG = "WallpaperBootReceiver"
     private const val ENQUEUE_WAIT_SECONDS = 4L
 
-    /** Maps a system broadcast action to its rotation reconciliation reason, or null if unrelated. */
+    /**
+     * Maps a system broadcast action to its rotation reconciliation reason, or null if unrelated.
+     *
+     * `MY_PACKAGE_REPLACED` maps to `REASON_CLOCK_CHANGE` rather than `REASON_BOOT`: WorkManager
+     * already preserves periodic/charging jobs across app updates without resetting their interval,
+     * while AlarmManager alarms are cancelled and must be re-armed.
+     */
     fun rotationReasonForAction(action: String?): String? = when {
-      action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED ->
+      action == Intent.ACTION_BOOT_COMPLETED ->
         WallpaperRotationScheduler.REASON_BOOT
-      WallpaperRotationScheduleMath.isClockChangeAction(action) ->
+      action == Intent.ACTION_MY_PACKAGE_REPLACED || WallpaperRotationScheduleMath.isClockChangeAction(action) ->
         WallpaperRotationScheduler.REASON_CLOCK_CHANGE
       else -> null
     }

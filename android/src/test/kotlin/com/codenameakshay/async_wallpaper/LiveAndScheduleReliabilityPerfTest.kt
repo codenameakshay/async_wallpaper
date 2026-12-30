@@ -122,13 +122,13 @@ class LiveAndScheduleReliabilityPerfTest {
   }
 
   @Test
-  fun `WallpaperBootReceiver maps package replacement and boot to rotation reconciliation`() {
+  fun `WallpaperBootReceiver maps package replacement to clock-change rearm without resetting interval`() {
     assertEquals(
       WallpaperRotationScheduler.REASON_BOOT,
       WallpaperBootReceiver.rotationReasonForAction(Intent.ACTION_BOOT_COMPLETED),
     )
     assertEquals(
-      WallpaperRotationScheduler.REASON_BOOT,
+      WallpaperRotationScheduler.REASON_CLOCK_CHANGE,
       WallpaperBootReceiver.rotationReasonForAction(Intent.ACTION_MY_PACKAGE_REPLACED),
     )
     assertEquals(
@@ -140,6 +140,39 @@ class LiveAndScheduleReliabilityPerfTest {
       WallpaperBootReceiver.rotationReasonForAction(Intent.ACTION_TIMEZONE_CHANGED),
     )
     assertNull(WallpaperBootReceiver.rotationReasonForAction("com.example.UNRELATED"))
+  }
+
+  @Test
+  fun `prepareLeasedRotationGeneration holds lease across rename with zero gap and releases on close`() {
+    val cacheRoot = temporary.newFolder("rot-leased-gen")
+    val active = File(cacheRoot, "generation-active").apply { mkdirs() }
+    val leased = prepareLeasedRotationGeneration(cacheRoot, "leased-new") { staging ->
+      File(staging, "wallpaper_0.jpg").writeText("new")
+      listOf("wallpaper_0.jpg")
+    }!!
+
+    // While leased is open, cleanup must NOT delete the newly renamed generation directory.
+    cleanupUnusedRotationGenerations(cacheRoot, active)
+    assertTrue(leased.prepared.directory.isDirectory)
+
+    leased.close()
+    cleanupUnusedRotationGenerations(cacheRoot, active)
+    assertFalse(leased.prepared.directory.exists())
+  }
+
+  @Test
+  fun `WallpaperRotationStore getConfig recovers cleanly from wrong-type preference keys`() {
+    val prefs = MemorySharedPreferences()
+    val strict = StrictSchedulePreferences(prefs)
+    val store = WallpaperRotationStore(strict)
+    assertTrue(
+      prefs.edit()
+        .putBoolean("is_running", true)
+        .putString("local_sources", "[\"/a.jpg\"]")
+        .putString("target", "wrong-type")
+        .commit(),
+    )
+    assertNull(store.getConfig())
   }
 
   @Test
@@ -422,6 +455,173 @@ class LiveAndScheduleReliabilityPerfTest {
     tracker.onUp(0.15f, -0.988f, 0f)
     assertTrue(tracker.x.isFinite() && tracker.y.isFinite())
     assertTrue("Expected responsive tilt after inversion, got x=${tracker.x}", abs(tracker.x) > 0.1f)
+  }
+
+  // --- Wave 2 Regression & Performance Tests ---
+
+  @Test
+  fun `VideoWallpaperRepository pending_reuse skips copy on active reapply and preserves crash recovery`() {
+    val dir = Files.createTempDirectory("vid-pending-reuse").toFile()
+    try {
+      val source = File(dir, "source.mp4").apply { writeText("video-payload-10mb") }
+      var copies = 0
+      val fs = object : VideoFileSystem {
+        override fun createTempFile(directory: File, prefix: String, suffix: String) =
+          File.createTempFile(prefix, suffix, directory)
+        override fun copyAndSync(source: java.io.InputStream, destination: File) {
+          java.io.FileOutputStream(destination).use { out -> source.copyTo(out) }
+        }
+        override fun copyFileAndSync(source: File, destination: File) {
+          copies += 1
+          source.inputStream().use { input -> copyAndSync(input, destination) }
+        }
+        override fun replaceAtomically(source: File, destination: File) {
+          if (!source.renameTo(destination)) throw java.io.IOException("rename failed")
+        }
+        override fun delete(file: File): Boolean = !file.exists() || file.delete()
+      }
+      val validator = VideoFileValidator {
+        VideoMetadata("video/mp4", 1920, 1080, 0, 5_000L)
+      }
+      val repo = VideoWallpaperRepository(dir, validator, fs)
+
+      // Initial prepare + promote copies once.
+      repo.preparePending(source)
+      assertEquals(1, copies)
+      repo.promotePending(VideoWallpaperScaleMode.CENTER_CROP)
+      assertEquals(VideoWallpaperScaleMode.CENTER_CROP, repo.activeScaleMode())
+
+      // Re-prepare the exact same active source: must use pending_reuse with 0 file copies!
+      repo.preparePending(source)
+      assertEquals(1, copies)
+      assertTrue(repo.pendingReuseFile.isFile)
+      assertFalse(repo.pendingFile.exists())
+
+      // Promote with a scale mode change updates scale mode without touching active video or copying.
+      repo.promotePending(VideoWallpaperScaleMode.FIT_CENTER)
+      assertEquals(1, copies)
+      assertEquals(VideoWallpaperScaleMode.FIT_CENTER, repo.activeScaleMode())
+      assertFalse(repo.pendingReuseFile.exists())
+      assertEquals("video-payload-10mb", repo.activeFile.readText())
+
+      // Crash recovery: journal + pending_reuse still present => rolls back uncommitted scale mode!
+      File(dir, "file.mp4.scale-mode").writeText(VideoWallpaperScaleMode.CENTER_CROP.name)
+      File(dir, "file.mp4.promotion-journal").writeText(VideoWallpaperScaleMode.FIT_CENTER.name)
+      repo.pendingReuseFile.writeText("REUSE|stale")
+      val restarted = VideoWallpaperRepository(dir, validator, fs)
+      assertEquals(VideoWallpaperScaleMode.FIT_CENTER, restarted.activeScaleMode())
+      assertFalse(File(dir, "file.mp4.promotion-journal").exists())
+    } finally {
+      dir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `ShaderProgramValidator rejects define loop bypass, counter mutation, and excessive nested loops`() {
+    val defineFor = """
+      #define L for
+      precision mediump float;
+      void main() {
+        L (int i = 0; i < 4; i++) { gl_FragColor = vec4(1.0); }
+      }
+    """.trimIndent()
+    val defineRes = ShaderProgramValidator.validate(defineFor, emptyList(), 30L)
+    assertTrue(defineRes is ShaderProgramValidator.Result.Invalid)
+    assertEquals(
+      ShaderProgramValidator.ErrorCode.SHADER_FORBIDDEN_CONSTRUCT,
+      (defineRes as ShaderProgramValidator.Result.Invalid).error.code,
+    )
+
+    val mutatedCounter = """
+      precision mediump float;
+      void main() {
+        for (int i = 0; i < 4; i++) {
+          i = 0;
+          gl_FragColor = vec4(float(i));
+        }
+      }
+    """.trimIndent()
+    val mutRes = ShaderProgramValidator.validate(mutatedCounter, emptyList(), 30L)
+    assertTrue(mutRes is ShaderProgramValidator.Result.Invalid)
+    assertEquals(
+      ShaderProgramValidator.ErrorCode.SHADER_DYNAMIC_LOOP,
+      (mutRes as ShaderProgramValidator.Result.Invalid).error.code,
+    )
+
+    // Nested 16 x 16 = 256 > 128 must be rejected.
+    val excessiveNested = """
+      precision mediump float;
+      void main() {
+        float acc = 0.0;
+        for (int i = 0; i < 16; i++) {
+          for (int j = 0; j < 16; j++) {
+            acc += 0.001;
+          }
+        }
+        gl_FragColor = vec4(acc);
+      }
+    """.trimIndent()
+    val nestedFail = ShaderProgramValidator.validate(excessiveNested, emptyList(), 30L)
+    assertTrue(nestedFail is ShaderProgramValidator.Result.Invalid)
+    assertEquals(
+      ShaderProgramValidator.ErrorCode.SHADER_LOOP_LIMIT_EXCEEDED,
+      (nestedFail as ShaderProgramValidator.Result.Invalid).error.code,
+    )
+
+    // Nested 8 x 8 = 64 <= 128 (with comparison `i == 2`, not assignment!) must be accepted.
+    val boundedNested = """
+      precision mediump float;
+      void main() {
+        float acc = 0.0;
+        for (int i = 0; i < 8; i++) {
+          if (i == 2) acc += 0.1;
+          for (int j = 0; j < 8; j++) {
+            acc += 0.001;
+          }
+        }
+        gl_FragColor = vec4(acc);
+      }
+    """.trimIndent()
+    assertTrue(ShaderProgramValidator.validate(boundedNested, emptyList(), 30L).isValid)
+    // Repeat call hits L1 string cache.
+    assertTrue(ShaderProgramValidator.validate(boundedNested, emptyList(), 30L).isValid)
+  }
+
+  @Test
+  fun `GlRenderer program binary envelope verifies CRC32 and rejects corrupted payloads`() {
+    val payload = byteArrayOf(10, 20, 30, 40, 50, 60, 70, 80)
+    val encoded = GlRenderer.encodeProgramBinaryEnvelope(format = 0x8741, binary = payload)
+    val decoded = GlRenderer.decodeProgramBinaryEnvelope(encoded)
+    assertNotNull(decoded)
+    assertEquals(0x8741, decoded!!.format)
+    org.junit.Assert.assertArrayEquals(payload, decoded.binary)
+
+    // Single-bit corruption in payload must fail CRC32 check.
+    val corrupted = encoded.copyOf()
+    corrupted[corrupted.size - 1] = (corrupted[corrupted.size - 1].toInt() xor 0x01).toByte()
+    assertNull(GlRenderer.decodeProgramBinaryEnvelope(corrupted))
+
+    // Truncated payload must be rejected cleanly.
+    assertNull(GlRenderer.decodeProgramBinaryEnvelope(encoded.copyOf(encoded.size - 2)))
+  }
+
+  @Test
+  fun `DailyScheduleMath fastOffset works across fresh cloned TimeZone instances and O(log N) immutable nextSwitch`() {
+    val epoch = 1_750_000_000_000L
+    val ny1 = TimeZone.getTimeZone("America/New_York")
+    val ny2 = TimeZone.getTimeZone("America/New_York")
+    assertFalse("Expected distinct cloned TimeZone instances", ny1 === ny2)
+    assertEquals(ny1.getOffset(epoch), DailyScheduleMath.fastOffset(ny1, epoch))
+    assertEquals(ny2.getOffset(epoch), DailyScheduleMath.fastOffset(ny2, epoch))
+
+    val raw = (0 until 100).map { it * 14 }
+    val immutable = DailyScheduleMath.asImmutableMinutes(
+      raw.mapIndexed { idx, m -> DailyScheduleEntry(m, "/f_$idx.jpg") },
+    )
+    assertEquals(
+      DailyScheduleMath.nextSwitchMs(raw, epoch, ny1),
+      DailyScheduleMath.nextSwitchMs(immutable, epoch, ny2),
+    )
   }
 
   private fun referenceNextStartOfWindowMillis(

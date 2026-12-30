@@ -1,6 +1,10 @@
 import Foundation
 import XCTest
 
+#if canImport(ImageIO)
+  import ImageIO
+#endif
+
 #if canImport(ObjectiveC)
   import Darwin
 #endif
@@ -59,8 +63,8 @@ final class DownloadTransportTests: XCTestCase {
         base64Encoded:
           "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOwD9wKAAIYAUbd/mmIAAAAAElFTkSuQmCC"
       )!
-      // Strip IEND trailer from PNG.
-      try onePixelPng.prefix(onePixelPng.count - 12).write(to: pngUrl)
+      // Truncate inside IDAT so pixel data is genuinely incomplete.
+      try onePixelPng.prefix(40).write(to: pngUrl)
       XCTAssertNil(WallpaperDownloadImage.prepareForPhotos(at: pngUrl))
       XCTAssertTrue(FileManager.default.fileExists(atPath: pngUrl.path))
 
@@ -72,6 +76,26 @@ final class DownloadTransportTests: XCTestCase {
       try truncatedJpeg.write(to: jpegUrl)
       XCTAssertNil(WallpaperDownloadImage.prepareForPhotos(at: jpegUrl))
       XCTAssertTrue(FileManager.default.fileExists(atPath: jpegUrl.path))
+    }
+
+    func testPngWithTrailingDataAfterIendFallsBackToImageIOAndSucceeds() throws {
+      let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("async-wallpaper-\(UUID().uuidString).download")
+      let expected = url.deletingPathExtension().appendingPathExtension("png")
+      defer {
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: expected)
+      }
+
+      var pngWithTrailer = Data(
+        base64Encoded:
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOwD9wKAAIYAUbd/mmIAAAAAElFTkSuQmCC"
+      )!
+      pngWithTrailer.append(Data(repeating: 0x00, count: 128))
+      try pngWithTrailer.write(to: url)
+
+      XCTAssertEqual(WallpaperDownloadImage.prepareForPhotos(at: url), expected)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: expected.path))
     }
 
     func testPrepareForPhotosIsIdempotentWhenExtensionAlreadyMatches() throws {
@@ -89,7 +113,7 @@ final class DownloadTransportTests: XCTestCase {
       XCTAssertTrue(FileManager.default.fileExists(atPath: pngUrl.path))
     }
 
-    func testPrepareForPhotosTranscodesBmpToPng() throws {
+    func testPrepareForPhotosTranscodesOpaqueBmpToJpeg() throws {
       let bmpUrl = FileManager.default.temporaryDirectory
         .appendingPathComponent("async-wallpaper-\(UUID().uuidString).download")
       var convertedUrl: URL?
@@ -98,7 +122,7 @@ final class DownloadTransportTests: XCTestCase {
         if let convertedUrl { try? FileManager.default.removeItem(at: convertedUrl) }
       }
 
-      // Minimal valid 1x1 24-bit BMP (58 bytes).
+      // Minimal valid 1x1 24-bit opaque BMP (58 bytes).
       let onePixelBmp = Data([
         0x42, 0x4D, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
         0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
@@ -110,12 +134,50 @@ final class DownloadTransportTests: XCTestCase {
 
       convertedUrl = WallpaperDownloadImage.prepareForPhotos(at: bmpUrl)
       XCTAssertNotNil(convertedUrl)
-      XCTAssertEqual(convertedUrl?.pathExtension, "png")
+      XCTAssertEqual(convertedUrl?.pathExtension, "jpg")
       XCTAssertEqual(
         convertedUrl.flatMap { WallpaperDownloadImage.typeIdentifier(at: $0) },
-        "public.png"
+        "public.jpeg"
       )
       XCTAssertFalse(FileManager.default.fileExists(atPath: bmpUrl.path))
+    }
+
+    func testMotionPhotoWithAppendedMp4AfterEoiFallsBackToImageIOAndSucceeds() throws {
+      let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("async-wallpaper-\(UUID().uuidString).download")
+      let expected = url.deletingPathExtension().appendingPathExtension("jpg")
+      defer {
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: expected)
+      }
+
+      // Generate a real 1x1 JPEG via ImageIO, then append 512 bytes of Motion Photo MP4 trailer
+      // so the EOI (FF D9) is far outside the last 64 bytes.
+      let onePixelPng = Data(
+        base64Encoded:
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOwD9wKAAIYAUbd/mmIAAAAAElFTkSuQmCC"
+      )!
+      guard let src = CGImageSourceCreateWithData(onePixelPng as CFData, nil),
+        let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
+      else {
+        XCTFail("Failed to decode seed PNG")
+        return
+      }
+      let jpegData = NSMutableData()
+      guard let dest = CGImageDestinationCreateWithData(jpegData, "public.jpeg" as CFString, 1, nil)
+      else {
+        XCTFail("Failed to create JPEG destination")
+        return
+      }
+      CGImageDestinationAddImage(dest, img, nil)
+      XCTAssertTrue(CGImageDestinationFinalize(dest))
+      var motionPhoto = Data(jpegData as Data)
+      motionPhoto.append(Data(repeating: 0x42, count: 512))
+      try motionPhoto.write(to: url)
+
+      XCTAssertEqual(WallpaperDownloadImage.prepareForPhotos(at: url), expected)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: expected.path))
+      XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
   #endif
 
@@ -135,6 +197,10 @@ final class DownloadTransportTests: XCTestCase {
     XCTAssertEqual(
       WallpaperDownloadTransport.normalizeHttpsUrl(from: "https://example.com/é.jpg?x=[1]")?.absoluteString,
       "https://example.com/%C3%A9.jpg?x=%5B1%5D"
+    )
+    XCTAssertEqual(
+      WallpaperDownloadTransport.normalizeHttpsUrl(from: "https://bücher\u{3002}example/a.jpg?q=a|b&p=100%")?.absoluteString,
+      "https://xn--bcher-kva.example/a.jpg?q=a%7Cb&p=100%25"
     )
     XCTAssertEqual(
       WallpaperDownloadTransport.normalizeHttpsUrl(from: "https://[2001:db8::1]:8443/a.jpg")?.absoluteString,
@@ -227,26 +293,83 @@ final class DownloadTransportTests: XCTestCase {
     XCTAssertTrue(observedAccept?.contains("image/jpeg") == true)
   }
 
-  func testRejectsExcessiveRedirectsBeyondMaximumHops() throws {
-    var hops = 0
-    StubURLProtocol.redirectHandler = { request in
-      hops += 1
-      let nextUrl = URL(string: "https://example.test/hop-\(hops).jpg")!
+  func testRejectsMp4FtypBrandEarlyWhileAllowingMislabeledCdnBinaryDownloads() throws {
+    // MP4 ftyp header ("....ftypisom") must be rejected as .invalidImage.
+    let mp4Header = Data([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D,
+      0x00, 0x00, 0x02, 0x00,
+    ])
+    StubURLProtocol.handler = { request in
       let response = HTTPURLResponse(
-        url: request.url!, statusCode: 302, httpVersion: nil,
-        headerFields: ["Location": nextUrl.absoluteString]
+        url: request.url!, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "application/octet-stream"]
       )!
-      return (response, URLRequest(url: nextUrl))
+      return (response, mp4Header)
     }
-    defer { StubURLProtocol.redirectHandler = nil }
-
-    let result = waitForDownload()
-
-    XCTAssertThrowsError(try result.get()) { error in
-      XCTAssertEqual(error as? WallpaperDownloadTransportError, .tooManyRedirects)
+    let mp4Result = waitForDownload()
+    XCTAssertThrowsError(try mp4Result.get()) { error in
+      XCTAssertEqual(error as? WallpaperDownloadTransportError, .invalidImage)
     }
-    XCTAssertEqual(hops, WallpaperDownloadTransport.maximumRedirects + 1)
+
+    // Mislabeled CDN binary Content-Type with valid PNG payload must succeed.
+    let onePixelPng = Data(
+      base64Encoded:
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mOwD9wKAAIYAUbd/mmIAAAAAElFTkSuQmCC"
+    )!
+    for contentType in ["application/x-download", "application/force-download", "text/plain"] {
+      StubURLProtocol.handler = { request in
+        let response = HTTPURLResponse(
+          url: request.url!, statusCode: 200, httpVersion: nil,
+          headerFields: ["Content-Type": contentType]
+        )!
+        return (response, onePixelPng)
+      }
+      let fileUrl = try waitForDownload().get()
+      defer { try? FileManager.default.removeItem(at: fileUrl) }
+      XCTAssertEqual(try Data(contentsOf: fileUrl), onePixelPng, contentType)
+    }
   }
+
+  func testDownloadAfterCancelAllAndInvalidateFailsCleanlyWithoutCrashing() {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [StubURLProtocol.self]
+    let transport = WallpaperDownloadTransport(configuration: configuration)
+    transport.cancelAllAndInvalidate()
+
+    let finished = expectation(description: "invalidated download completes")
+    var result: Result<URL, Error>!
+    transport.download(from: URL(string: "https://example.test/image.png")!) { downloadResult in
+      result = downloadResult
+      finished.fulfill()
+    }
+    wait(for: [finished], timeout: 5)
+    XCTAssertThrowsError(try result.get()) { error in
+      XCTAssertEqual(error as? WallpaperDownloadTransportError, .transportFailure)
+    }
+  }
+
+  #if canImport(ObjectiveC)
+    func testRejectsExcessiveRedirectsBeyondMaximumHops() throws {
+      var hops = 0
+      StubURLProtocol.redirectHandler = { request in
+        hops += 1
+        let nextUrl = URL(string: "https://example.test/hop-\(hops).jpg")!
+        let response = HTTPURLResponse(
+          url: request.url!, statusCode: 302, httpVersion: nil,
+          headerFields: ["Location": nextUrl.absoluteString]
+        )!
+        return (response, URLRequest(url: nextUrl))
+      }
+      defer { StubURLProtocol.redirectHandler = nil }
+
+      let result = waitForDownload()
+
+      XCTAssertThrowsError(try result.get()) { error in
+        XCTAssertEqual(error as? WallpaperDownloadTransportError, .tooManyRedirects)
+      }
+      XCTAssertEqual(hops, WallpaperDownloadTransport.maximumRedirects + 1)
+    }
+  #endif
 
   func testSweepOrphanedTemporaryFilesRemovesOnlyStalePluginFiles() throws {
     let tempDir = FileManager.default.temporaryDirectory
@@ -530,15 +653,19 @@ final class DownloadTransportTests: XCTestCase {
     var result: Result<URL, Error>!
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [StubURLProtocol.self]
-    WallpaperDownloadTransport(maximumBytes: maximumBytes, configuration: configuration)
-      .download(
-        from: URL(string: "https://example.test/image.png")!
-      ) { downloadResult in
-        onCompletion?(downloadResult)
-        result = downloadResult
-        finished.fulfill()
-      }
+    let transport = WallpaperDownloadTransport(
+      maximumBytes: maximumBytes,
+      configuration: configuration
+    )
+    transport.download(
+      from: URL(string: "https://example.test/image.png")!
+    ) { downloadResult in
+      onCompletion?(downloadResult)
+      result = downloadResult
+      finished.fulfill()
+    }
     wait(for: [finished], timeout: 5)
+    withExtendedLifetime(transport) {}
     return result
   }
 
@@ -687,8 +814,12 @@ XCTMain([
       DownloadTransportTests.testRetriesOnceOnTransientConnectionLostBeforeResponseAndSendsAcceptHeader
     ),
     (
-      "testRejectsExcessiveRedirectsBeyondMaximumHops",
-      DownloadTransportTests.testRejectsExcessiveRedirectsBeyondMaximumHops
+      "testRejectsMp4FtypBrandEarlyWhileAllowingMislabeledCdnBinaryDownloads",
+      DownloadTransportTests.testRejectsMp4FtypBrandEarlyWhileAllowingMislabeledCdnBinaryDownloads
+    ),
+    (
+      "testDownloadAfterCancelAllAndInvalidateFailsCleanlyWithoutCrashing",
+      DownloadTransportTests.testDownloadAfterCancelAllAndInvalidateFailsCleanlyWithoutCrashing
     ),
     (
       "testSweepOrphanedTemporaryFilesRemovesOnlyStalePluginFiles",

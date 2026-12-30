@@ -66,8 +66,8 @@ class AsyncWallpaper {
     }
     // Special stop characters for single-check section loops.
     table[0x25] |= _flagPathStop | _flagQueryStop | _flagFragStop; // %
-    table[0x5b] |= _flagPathStop; // [
-    table[0x5d] |= _flagPathStop; // ]
+    table[0x5b] |= _flagPathStop | _flagContentStop; // [
+    table[0x5d] |= _flagPathStop | _flagContentStop; // ]
     table[0x3f] |= _flagPathStop | _flagContentStop; // ?
     table[0x23] |=
         _flagPathStop | _flagQueryStop | _flagFragStop | _flagContentStop; // #
@@ -98,6 +98,7 @@ class AsyncWallpaper {
     api: _api,
   );
   static WallpaperClient _client = _defaultClient;
+  static Future<bool> Function(StaticWallpaperRequest)? _debugPrewarmHandler;
   static Future<String>? _cachedPlatformVersionFuture;
   static TargetPlatform? _cachedPlatformVersionPlatform;
   static Future<MaterialYouSupport>? _cachedMaterialYouSupportFuture;
@@ -171,13 +172,23 @@ class AsyncWallpaper {
   @visibleForTesting
   static void debugSetClient(WallpaperClient client) {
     _client = client;
+    _debugPrewarmHandler = null;
     _clearCaches();
+  }
+
+  /// Overrides [prewarmWallpaper] in tests without changing [WallpaperClient].
+  @visibleForTesting
+  static void debugSetPrewarmHandler(
+    Future<bool> Function(StaticWallpaperRequest)? handler,
+  ) {
+    _debugPrewarmHandler = handler;
   }
 
   /// Restores the default platform client after a test override.
   @visibleForTesting
   static void debugResetClient() {
     _client = _defaultClient;
+    _debugPrewarmHandler = null;
     _clearCaches();
   }
 
@@ -202,12 +213,15 @@ class AsyncWallpaper {
     if (inFlight != null) {
       return inFlight;
     }
-    final future = _fetchMaterialYouSupport();
+    late final Future<MaterialYouSupport> future;
+    future = _fetchMaterialYouSupport(() => future);
     _inFlightMaterialYouSupportFuture = future;
     return future;
   }
 
-  static Future<MaterialYouSupport> _fetchMaterialYouSupport() async {
+  static Future<MaterialYouSupport> _fetchMaterialYouSupport(
+    Future<MaterialYouSupport> Function() self,
+  ) async {
     try {
       final data = await _api.checkMaterialYouSupport();
       final result = MaterialYouSupport(
@@ -215,9 +229,11 @@ class AsyncWallpaper {
         androidVersion: data.androidVersion ?? 'Unknown',
         sdkInt: data.sdkInt ?? 0,
       );
-      _cachedMaterialYouSupportFuture = Future<MaterialYouSupport>.value(
-        result,
-      );
+      if (identical(_inFlightMaterialYouSupportFuture, self())) {
+        _cachedMaterialYouSupportFuture = Future<MaterialYouSupport>.value(
+          result,
+        );
+      }
       return result;
     } catch (_) {
       return const MaterialYouSupport(
@@ -226,7 +242,9 @@ class AsyncWallpaper {
         sdkInt: 0,
       );
     } finally {
-      _inFlightMaterialYouSupportFuture = null;
+      if (identical(_inFlightMaterialYouSupportFuture, self())) {
+        _inFlightMaterialYouSupportFuture = null;
+      }
     }
   }
 
@@ -292,7 +310,13 @@ class AsyncWallpaper {
       return false;
     }
     try {
-      return await _api.prewarmWallpaper(
+      final override = _debugPrewarmHandler;
+      if (override != null) {
+        return await override(request);
+      }
+      final client = _client;
+      final api = client is PigeonWallpaperClient ? client.internalApi : _api;
+      return await api.prewarmWallpaper(
         staticWallpaperRequestToWireData(request),
       );
     } catch (_) {
@@ -607,9 +631,7 @@ class AsyncWallpaper {
       if (!hasInvalidUrl) {
         final item = RotationSourceData(
           source: raw,
-          sourceType: isUrl
-              ? RotationSourceTypeData.url
-              : RotationSourceTypeData.file,
+          sourceType: rotationSourceTypeToData(entry.sourceType),
         );
         sourceDataList[i] = item;
         if (isUrl && count >= 4) {
@@ -813,9 +835,7 @@ class AsyncWallpaper {
       if (errorPriority == 0) {
         final sourceData = RotationSourceData(
           source: raw,
-          sourceType: isUrl
-              ? RotationSourceTypeData.url
-              : RotationSourceTypeData.file,
+          sourceType: rotationSourceTypeToData(entry.source.sourceType),
         );
         if (isUrl && count >= 4) {
           (seenValidUrls ??= HashMap<String, RotationSourceData>())[raw] =

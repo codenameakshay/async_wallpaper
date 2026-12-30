@@ -51,7 +51,7 @@ internal object WallpaperRotationRunner {
           operations += WallpaperRotationScheduler.cancelCharging(context)
         }
         reconcileTimeOfDay(context, config, currentGeneration)
-        WallpaperRotationScheduler.await(operations)
+        WallpaperRotationScheduler.await(operations, timeoutMillis = 4_000L)
       }
       WallpaperRotationScheduler.REASON_CLOCK_CHANGE -> {
         reconcileTimeOfDay(context, config, currentGeneration)

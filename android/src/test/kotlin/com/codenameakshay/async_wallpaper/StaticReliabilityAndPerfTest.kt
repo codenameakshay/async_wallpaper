@@ -22,6 +22,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -373,6 +374,250 @@ class StaticReliabilityAndPerfTest {
     assertThrows(IllegalArgumentException::class.java) {
       HttpsSourceUrlParser.parse("https://bücher.example:0/image.jpg", allowUserInfo = false)
     }
+  }
+
+  @Test
+  fun `HttpTransferPolicy retries wrapped OkHttp EOFException and unexpected end of stream while rejecting SSL and DNS causes`() {
+    assertTrue(HttpTransferPolicy.isRetryableNetworkException(IOException("wrapped", EOFException("eof"))))
+    assertTrue(HttpTransferPolicy.isRetryableNetworkException(IOException("unexpected end of stream on Connection")))
+    assertTrue(HttpTransferPolicy.isRetryableNetworkException(IOException("HTTP/2 stream was reset: CANCEL")))
+    assertTrue(HttpTransferPolicy.isRetryableNetworkException(IOException("Connection reset by peer")))
+    assertFalse(
+      "Wrapped SSLException must never retry even if outer message looks retryable",
+      HttpTransferPolicy.isRetryableNetworkException(
+        IOException("unexpected end of stream", SSLException("handshake failed")),
+      ),
+    )
+    assertFalse(
+      "Wrapped UnknownHostException must never retry",
+      HttpTransferPolicy.isRetryableNetworkException(
+        IOException("connect failed", UnknownHostException("missing.invalid")),
+      ),
+    )
+
+    // Cycle-safe cause walk must terminate without StackOverflowError.
+    val cycleA = IOException("cycleA")
+    val cycleB = IOException("cycleB", cycleA)
+    cycleA.initCause(cycleB)
+    assertFalse(HttpTransferPolicy.isRetryableNetworkException(cycleA))
+  }
+
+  @Test
+  fun `formatStatComponents incorporates st_ctime so same-mtime metadata or in-place changes never collide`() {
+    val before = WallpaperFastCache.formatStatComponents(
+      prefix = "file:/data/wall.jpg",
+      dev = 10L,
+      ino = 200L,
+      size = 4096L,
+      mtimeSec = 1_750_000_000L,
+      mtimeNsec = 123L,
+      ctimeSec = 1_750_000_000L,
+      ctimeNsec = 123L,
+    )
+    val afterCtimeChange = WallpaperFastCache.formatStatComponents(
+      prefix = "file:/data/wall.jpg",
+      dev = 10L,
+      ino = 200L,
+      size = 4096L,
+      mtimeSec = 1_750_000_000L,
+      mtimeNsec = 123L,
+      ctimeSec = 1_750_000_001L,
+      ctimeNsec = 456L,
+    )
+    assertNotEquals(before, afterCtimeChange)
+  }
+
+  @Test
+  fun `StaticWallpaperEngine preserves lossless PNG encoding for PNG sources and alpha bitmaps`() {
+    assertTrue(StaticWallpaperEngine.shouldEncodeLosslessPng("image/png", hasAlpha = false))
+    assertTrue(StaticWallpaperEngine.shouldEncodeLosslessPng("IMAGE/PNG", hasAlpha = false))
+    assertTrue(StaticWallpaperEngine.shouldEncodeLosslessPng("image/jpeg", hasAlpha = true))
+    assertTrue(StaticWallpaperEngine.shouldEncodeLosslessPng("image/webp", hasAlpha = true))
+    assertFalse(StaticWallpaperEngine.shouldEncodeLosslessPng("image/jpeg", hasAlpha = false))
+    assertFalse(StaticWallpaperEngine.shouldEncodeLosslessPng("image/webp", hasAlpha = false))
+    assertFalse(StaticWallpaperEngine.shouldEncodeLosslessPng(null, hasAlpha = false))
+  }
+
+  @Test
+  fun `hasCmykSofMarker scans past APP2 ICC segments larger than 64 KiB`() {
+    val out = ByteArrayOutputStream()
+    out.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte()))
+    // Two 40 KiB APP2 segments (80 KiB total > old 64 KiB scan limit) before SOF0.
+    repeat(2) {
+      val payloadLen = 40_000
+      val segLen = payloadLen + 2
+      out.write(byteArrayOf(0xFF.toByte(), 0xE2.toByte()))
+      out.write((segLen ushr 8) and 0xFF)
+      out.write(segLen and 0xFF)
+      out.write(ByteArray(payloadLen))
+    }
+    // 4-component CMYK SOF0 marker after 80 KiB of APP2 segments.
+    out.write(
+      byteArrayOf(
+        0xFF.toByte(), 0xC0.toByte(), 0x00, 0x14, 0x08, 0x00, 0x10, 0x00, 0x10, 0x04,
+        0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0x04, 0x11, 0x01,
+        0xFF.toByte(), 0xD9.toByte(),
+      ),
+    )
+    assertTrue(StaticWallpaperEngine.hasCmykSofMarker(out.toByteArray()))
+  }
+
+  @Test
+  fun `singleflight coalesced TempFile stays readable across all concurrent callers and deletes only on final release`() {
+    val spillFile = File.createTempFile("coalesced-temp-", ".image", tempDir)
+    val expectedContent = ByteArray(1024) { (it and 0xFF).toByte() }
+    spillFile.writeBytes(expectedContent)
+
+    val workers = Executors.newFixedThreadPool(6)
+    val startGate = CountDownLatch(1)
+    val leaderInside = CountDownLatch(1)
+    val releaseLeader = CountDownLatch(1)
+    val allReadDone = CountDownLatch(6)
+    val fetchCount = AtomicInteger(0)
+
+    try {
+      val futures = (0 until 6).map { idx ->
+        workers.submit<ByteArray> {
+          assertTrue(startGate.await(5, TimeUnit.SECONDS))
+          val payload = WallpaperFastCache.coalesceUrlFetch(
+            key = "https://cdn.example.com/huge-temp.jpg",
+            onShare = { value, followers ->
+              value.addFollowers(followers)
+            },
+            onRelease = { value ->
+              value.release()
+            },
+          ) {
+            fetchCount.incrementAndGet()
+            leaderInside.countDown()
+            assertTrue(releaseLeader.await(5, TimeUnit.SECONDS))
+            WallpaperSourceLoader.ResolvedUrlPayload.TempFile(spillFile)
+          }
+          try {
+            // Simulate staggered decode times across leader and followers.
+            Thread.sleep((idx * 10).toLong())
+            assertTrue("Shared temp file must remain readable for caller $idx", payload.file.isFile)
+            payload.file.readBytes()
+          } finally {
+            allReadDone.countDown()
+            payload.release()
+          }
+        }
+      }
+
+      startGate.countDown()
+      assertTrue(leaderInside.await(5, TimeUnit.SECONDS))
+      // Let followers queue on the singleflight slot before releasing leader.
+      Thread.sleep(50)
+      releaseLeader.countDown()
+
+      futures.forEach { future ->
+        assertArrayEquals(expectedContent, future.get(5, TimeUnit.SECONDS))
+      }
+      assertTrue(allReadDone.await(5, TimeUnit.SECONDS))
+      assertEquals(1, fetchCount.get())
+      assertFalse("Shared temp file must be deleted once final refCount drops to zero", spillFile.exists())
+    } finally {
+      workers.shutdownNow()
+    }
+  }
+
+  @Test
+  fun `singleflight leader interruption lets followers retry independently instead of failing`() {
+    val workers = Executors.newFixedThreadPool(2)
+    val leaderStarted = CountDownLatch(1)
+    val attempts = AtomicInteger(0)
+    try {
+      val leaderFuture = workers.submit<String> {
+        WallpaperFastCache.coalesceUrlFetch("https://cdn.example.com/interrupt-test.jpg") {
+          attempts.incrementAndGet()
+          leaderStarted.countDown()
+          Thread.sleep(5_000)
+          "never"
+        }
+      }
+      assertTrue(leaderStarted.await(5, TimeUnit.SECONDS))
+      val followerFuture = workers.submit<String> {
+        WallpaperFastCache.coalesceUrlFetch("https://cdn.example.com/interrupt-test.jpg") {
+          attempts.incrementAndGet()
+          "follower-succeeded"
+        }
+      }
+      Thread.sleep(40)
+      leaderFuture.cancel(true)
+      assertEquals("follower-succeeded", followerFuture.get(5, TimeUnit.SECONDS))
+      assertEquals(2, attempts.get())
+    } finally {
+      workers.shutdownNow()
+    }
+  }
+
+  @Test
+  fun `URL header-only revalidation, 304 expiry sidecar, and 304 no-store eviction work without rewriting payload`() {
+    val nowMs = 1_750_000_000_000L
+    val url = "https://cdn.example.com/sidecar.jpg"
+    val payload = ByteArray(4096) { (it * 19).toByte() }
+    val fp = WallpaperFastCache.bytesFingerprint(payload)
+    val entry = WallpaperFastCache.CachedUrlEntry(
+      bytes = payload,
+      contentType = "image/jpeg",
+      expiresAtEpochMs = nowMs + 10_000L,
+      etag = "\"etag-sidecar\"",
+      lastModified = "Wed, 16 Jun 2027 12:00:00 GMT",
+      contentFingerprint = fp,
+    )
+
+    WallpaperFastCache.writeUrlToDiskSync(tempDir, url, entry)
+    val meta = WallpaperFastCache.readUrlHeaderFromDiskDir(tempDir, url)
+    assertNotNull(meta)
+    assertEquals("\"etag-sidecar\"", meta!!.etag)
+    assertEquals("Wed, 16 Jun 2027 12:00:00 GMT", meta.lastModified)
+    assertEquals(fp, meta.contentFingerprint)
+
+    // Expired at nowMs + 20_000L before 304 sidecar refresh.
+    assertNull(WallpaperFastCache.readUrlFromDiskDir(tempDir, url, nowMs + 20_000L, allowStaleForRevalidation = false))
+
+    // Write tiny 20-byte .exp sidecar extending expiry to nowMs + 120_000L without touching .bin.
+    val binFile = File(tempDir, "aw_url_cache").listFiles { f -> f.name.endsWith(".bin") }!!.single()
+    val binModBefore = binFile.lastModified()
+    WallpaperFastCache.writeUrlExpirySidecarSync(tempDir, url, nowMs + 120_000L)
+    val refreshed = WallpaperFastCache.readUrlFromDiskDir(tempDir, url, nowMs + 20_000L, allowStaleForRevalidation = false)
+    assertNotNull("Sidecar expiry must make cached entry fresh again", refreshed)
+    assertEquals(nowMs + 120_000L, refreshed!!.expiresAtEpochMs)
+    assertEquals(binModBefore, binFile.lastModified())
+
+    // Simulate 304 with Cache-Control: no-store -> removeUrlFromDiskDir deletes both .bin and .exp.
+    WallpaperFastCache.removeUrlFromDiskDir(tempDir, url)
+    assertNull(WallpaperFastCache.readUrlHeaderFromDiskDir(tempDir, url))
+    assertNull(WallpaperFastCache.readUrlFromDiskDir(tempDir, url, nowMs + 20_000L, allowStaleForRevalidation = true))
+  }
+
+  @Test
+  fun `applyBothScreens warm BOTH short-circuits cleanly and records mirrored vs independent lock`() {
+    val key = "file:/tmp/both-warm.jpg:1:2:1024:10:0:10:0|1080x2400|CENTER_CROP"
+    WallpaperFastCache.recordApplied(WallpaperManager.FLAG_SYSTEM, 501, key)
+    WallpaperFastCache.recordAppliedLockMirrorsHome(501, key)
+
+    var combinedCalls = 0
+    val appliedFlags = mutableListOf<Int>()
+    val result = applyBothScreens(
+      isApplied = { flag ->
+        when (flag) {
+          WallpaperManager.FLAG_SYSTEM -> true
+          WallpaperManager.FLAG_LOCK -> true
+          else -> false
+        }
+      },
+      applyTarget = { flag ->
+        appliedFlags += flag
+        OperationResultPolicy.appliedTarget()
+      },
+      applyCombined = { combinedCalls++ },
+    )
+    assertEquals(OperationStatusData.APPLIED, result.status)
+    assertEquals(0, combinedCalls)
+    assertTrue(appliedFlags.isEmpty())
+    assertFalse(WallpaperFastCache.isNonMonotonicDetected())
   }
 
   private fun buildMinimalPng(colorType: Int, extraChunkType: String? = null): ByteArray {

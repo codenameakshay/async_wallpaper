@@ -8,6 +8,7 @@ import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
 import android.util.Log
 import android.view.SurfaceHolder
@@ -45,6 +46,8 @@ class VideoLiveWallpaper : WallpaperService() {
     private var playerGeneration = 0L
     private var surfaceTainted = false
     private var serverDiedRetryCount = 0
+    private var rendererRecoveryCount = 0
+    private var lastPreparedElapsedMs = 0L
     private var pendingRetryRunnable: Runnable? = null
 
     override fun onSurfaceCreated(holder: SurfaceHolder) {
@@ -52,6 +55,8 @@ class VideoLiveWallpaper : WallpaperService() {
       synchronized(lifecycleLock) {
         surfaceTainted = false
         serverDiedRetryCount = 0
+        rendererRecoveryCount = 0
+        lastPreparedElapsedMs = 0L
         cancelPendingRetryLocked()
         if (stateMachine.onSurfaceCreated() == VideoPlaybackAction.PREPARE) {
           preparePlayerLocked(holder)
@@ -153,7 +158,7 @@ class VideoLiveWallpaper : WallpaperService() {
             if (!isCurrentPlayer(preparedPlayer, generation)) {
               return@synchronized
             }
-            serverDiedRetryCount = 0
+            lastPreparedElapsedMs = SystemClock.elapsedRealtime()
             // Re-assert looping after prepareAsync for OEM MediaPlayers that reset it.
             runCatching { preparedPlayer.isLooping = true }
             applyActionLocked(stateMachine.onPrepared())
@@ -178,6 +183,13 @@ class VideoLiveWallpaper : WallpaperService() {
           synchronized(lifecycleLock) {
             if (isCurrentPlayer(failedPlayer, generation)) {
               Log.e(TAG, "Live wallpaper player error: what=$what extra=$extra")
+              if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED &&
+                lastPreparedElapsedMs > 0L &&
+                SystemClock.elapsedRealtime() - lastPreparedElapsedMs >= SUSTAINED_PLAYBACK_RESET_MS
+              ) {
+                serverDiedRetryCount = 0
+              }
+              lastPreparedElapsedMs = 0L
               handlePlayerFailureLocked()
               if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED) {
                 scheduleServerDiedRetryLocked()
@@ -206,7 +218,7 @@ class VideoLiveWallpaper : WallpaperService() {
               holder.surface,
               frame.width(),
               frame.height(),
-              onUnhealthy = { scheduleRendererRecovery(generation) },
+              onUnhealthy = { failedRenderer -> scheduleRendererRecovery(failedRenderer) },
             )
             if (fitRenderer == null) {
               Log.e(TAG, "fitCenter needs OpenGL ES 2; the video fills the screen without letterboxing")
@@ -225,6 +237,12 @@ class VideoLiveWallpaper : WallpaperService() {
         player.setVolume(0f, 0f)
         player.setVideoScalingMode(snapshot.scaleMode.mediaPlayerMode())
         player.prepareAsync()
+      } catch (error: RendererInitTimeoutException) {
+        runCatching { snapshot.close() }
+        // EGL may still connect to holder.surface after an init timeout; taint the surface.
+        surfaceTainted = true
+        Log.e(TAG, "Timed out initializing live wallpaper fit renderer", error)
+        handlePlayerFailureLocked()
       } catch (error: Exception) {
         runCatching { snapshot.close() }
         Log.e(TAG, "Failed to prepare live wallpaper player", error)
@@ -232,16 +250,23 @@ class VideoLiveWallpaper : WallpaperService() {
       }
     }
 
-    private fun scheduleRendererRecovery(failedGeneration: Long) {
+    private fun scheduleRendererRecovery(failedRenderer: VideoFitRenderer) {
       mainHandler.post {
         synchronized(lifecycleLock) {
-          if (playerGeneration != failedGeneration ||
+          if (fitRenderer !== failedRenderer ||
             !stateMachine.hasSurface ||
-            stateMachine.state == VideoPlaybackState.RELEASED
+            stateMachine.state == VideoPlaybackState.RELEASED ||
+            surfaceTainted
           ) {
             return@synchronized
           }
-          Log.w(TAG, "Recovering live wallpaper video fit renderer after EGL error")
+          if (rendererRecoveryCount >= MAX_RENDERER_RECOVERIES) {
+            Log.w(TAG, "Stopping video fit renderer recovery after $rendererRecoveryCount attempts")
+            handlePlayerFailureLocked()
+            return@synchronized
+          }
+          rendererRecoveryCount += 1
+          Log.w(TAG, "Recovering live wallpaper video fit renderer after EGL error (attempt $rendererRecoveryCount)")
           if (stateMachine.onAssetReapplied() == VideoPlaybackAction.PREPARE) {
             releasePlayerLocked(keepFitRenderer = false)
             preparePlayerLocked(surfaceHolder)
@@ -350,6 +375,8 @@ class VideoLiveWallpaper : WallpaperService() {
 
   companion object {
     private const val TAG = "VideoLiveWallpaper"
+    private const val SUSTAINED_PLAYBACK_RESET_MS = 10_000L
+    private const val MAX_RENDERER_RECOVERIES = 3
     private val SERVER_DIED_BACKOFF_MS = longArrayOf(500L, 1_500L, 3_000L)
 
     internal fun serverDiedBackoffMillis(retryIndex: Int): Long? =

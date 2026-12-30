@@ -6,12 +6,13 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.res.AssetFileDescriptor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.ColorSpace
 import android.media.ExifInterface
 import android.net.Uri
-import android.os.Build
+import android.system.Os
+import android.system.OsConstants
 import androidx.core.net.toUri
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -82,6 +83,7 @@ class StaticWallpaperEngine(
     var sourceBitmap: Bitmap? = null
     var transformedBitmap: Bitmap? = null
     var resolvedUrl: WallpaperSourceLoader.ResolvedUrlPayload? = null
+    var urlConsumed = false
     return try {
       if (validated.source.kind == WallpaperSourceKindData.URL) {
         val rawUrl = validated.source.url?.takeIf { it.isNotBlank() } ?: return false
@@ -124,6 +126,7 @@ class StaticWallpaperEngine(
       }
 
       val loaded = if (resolvedUrl != null) {
+        urlConsumed = true
         sourceLoader.decodeResolvedUrlPayload(resolvedUrl, targetWidth, targetHeight, validated.scaleMode)
       } else {
         sourceLoader.loadWithMetadata(
@@ -143,7 +146,7 @@ class StaticWallpaperEngine(
         targetWidth = targetWidth,
         targetHeight = targetHeight,
       )
-      val useLosslessPng = transformedBitmap.hasAlpha()
+      val useLosslessPng = shouldEncodeLosslessPng(loaded.sourceMimeType, transformedBitmap.hasAlpha())
       val compressFormat = if (useLosslessPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
       val compressQuality = if (useLosslessPng) 100 else JPEG_ENCODE_QUALITY
       val encodedStream = DirectByteArrayOutputStream(ENCODED_STREAM_INITIAL_BYTES)
@@ -165,6 +168,9 @@ class StaticWallpaperEngine(
     } catch (_: Exception) {
       false
     } finally {
+      if (!urlConsumed && resolvedUrl is WallpaperSourceLoader.ResolvedUrlPayload.TempFile) {
+        resolvedUrl.release()
+      }
       transformedBitmap.recycleOwned(except = sourceBitmap)
       sourceBitmap.recycleOwned()
     }
@@ -328,205 +334,275 @@ class StaticWallpaperEngine(
     }
 
     val (targetWidth, targetHeight) = BitmapTransformer.wallpaperCanvasSize(appContext)
-    val sourceFingerprint = resolveInitialFingerprint(request.source)
-    var preparedKey = sourceFingerprint?.let {
-      preparedCacheKey(it, targetWidth, targetHeight, request.scaleMode)
-    }
 
-    // Fast Path 0: authoritative OS WallpaperManager.getWallpaperId short-circuit.
-    val initialKey = preparedKey
-    if (initialKey != null && isTargetAlreadyApplied(request.target, initialKey)) {
-      return OperationResultPolicy.applied(request.target)
-    }
-
-    // Fast Path 1: reuse pre-encoded display-sized stream from RAM or persistent disk cache.
-    if (preparedKey != null) {
-      val cachedBytes = WallpaperFastCache.getPreparedStream(appContext, preparedKey)
-      if (cachedBytes != null) {
-        return applyPreparedStream(
-          target = request.target,
-          encodedBytes = cachedBytes,
-          length = cachedBytes.size,
-          preparedKey = preparedKey,
-        )
-      }
-    }
-
-    // Fast Path 2 (non-URL): zero-decode passthrough for upright exact-display-size JPEG/PNG
-    // from FILE_PATH, BYTES, or CONTENT_URI.
-    if (request.source.kind != WallpaperSourceKindData.URL) {
-      val passthrough = tryExactMatchPassthrough(
-        source = request.source,
-        targetWidth = targetWidth,
-        targetHeight = targetHeight,
-        scaleMode = request.scaleMode,
-        initialFingerprint = sourceFingerprint,
-      )
-      if (passthrough != null) {
-        val effectiveKey = passthrough.preparedKey ?: preparedKey
-        if (effectiveKey != null) {
-          WallpaperFastCache.putPreparedStream(effectiveKey, passthrough.cacheableBytes(), appContext)
-        }
-        return applyPreparedStream(
-          target = request.target,
-          encodedBytes = passthrough.bytes,
-          length = passthrough.bytes.size,
-          preparedKey = effectiveKey,
-        )
-      }
-    }
-
-    // Fast Path 3: fetch URL (if URL) and re-check Fast Paths 0, 1, 2 BEFORE decoding pixels;
-    // otherwise target-aware decode + transform + encode once outside wallpaperMutationLock.
-    var sourceBitmap: Bitmap? = null
-    var transformedBitmap: Bitmap? = null
-    return try {
-      val loaded = if (request.source.kind == WallpaperSourceKindData.URL) {
-        val rawUrl = request.source.url?.takeIf { it.isNotBlank() }
-          ?: throw WallpaperSourceException(WallpaperSourceLoader.ERROR_INVALID_SOURCE, "A wallpaper URL is required.")
-        val urlPayload = sourceLoader.resolveUrlPayload(rawUrl)
-        if (urlPayload is WallpaperSourceLoader.ResolvedUrlPayload.InMemory) {
-          val urlKey = preparedCacheKey(urlPayload.contentFingerprint, targetWidth, targetHeight, request.scaleMode)
-          preparedKey = urlKey
-          // Re-check Fast Path 0 BEFORE decoding pixels!
-          if (isTargetAlreadyApplied(request.target, urlKey)) {
-            sourceLoader.cacheVerifiedUrlPayload(urlPayload)
-            return OperationResultPolicy.applied(request.target)
-          }
-          // Re-check Fast Path 1 (RAM + persistent disk prepared cache) BEFORE decoding pixels!
-          val cachedPrepared = WallpaperFastCache.getPreparedStream(appContext, urlKey)
-          if (cachedPrepared != null) {
-            sourceLoader.cacheVerifiedUrlPayload(urlPayload)
-            return applyPreparedStream(
-              target = request.target,
-              encodedBytes = cachedPrepared,
-              length = cachedPrepared.size,
-              preparedKey = urlKey,
+    // Single-open CONTENT_URI lifecycle: reuse ONE AssetFileDescriptor across fingerprint,
+    // Fast Path 0/1, exact-match passthrough, and ImageDecoder decode (1 provider open instead of 3).
+    var openedContentUri: Uri? = null
+    var openedContentAfd: AssetFileDescriptor? = null
+    var sourceFingerprint: String? = null
+    try {
+      if (request.source.kind == WallpaperSourceKindData.CONTENT_URI) {
+        val rawUri = request.source.contentUri?.takeIf { it.isNotBlank() }
+        if (rawUri != null) {
+          val validatedUri = try {
+            sourceLoader.validateContentUri(rawUri)
+          } catch (error: WallpaperSourceException) {
+            return OperationResultPolicy.failed(
+              request.target,
+              code = error.code,
+              message = error.message ?: "Unable to load the wallpaper source.",
             )
           }
-          // Fast Path 2 for URLs: upright exact-display-size JPEG/PNG passthrough!
-          val urlPassthrough = tryExactMatchPassthroughBytes(
-            bytes = urlPayload.bytes,
+          openedContentUri = validatedUri
+          val afd = try {
+            sourceLoader.openContentUriDescriptorOrNull(validatedUri)
+          } catch (error: WallpaperSourceException) {
+            return OperationResultPolicy.failed(
+              request.target,
+              code = error.code,
+              message = error.message ?: "Unable to load the wallpaper source.",
+            )
+          }
+          openedContentAfd = afd
+          if (afd != null) {
+            sourceFingerprint = WallpaperFastCache.fstatFingerprint("content:$rawUri", afd.fileDescriptor)
+          }
+        }
+      } else {
+        sourceFingerprint = resolveInitialFingerprint(request.source)
+      }
+
+      var preparedKey = sourceFingerprint?.let {
+        preparedCacheKey(it, targetWidth, targetHeight, request.scaleMode)
+      }
+
+      // Fast Path 0: authoritative OS WallpaperManager.getWallpaperId short-circuit.
+      val initialKey = preparedKey
+      if (initialKey != null && isTargetAlreadyApplied(request.target, initialKey)) {
+        return OperationResultPolicy.applied(request.target)
+      }
+
+      // Fast Path 1: reuse pre-encoded display-sized stream from RAM or persistent disk cache.
+      if (preparedKey != null) {
+        val cachedBytes = WallpaperFastCache.getPreparedStream(appContext, preparedKey)
+        if (cachedBytes != null) {
+          return applyPreparedStream(
+            target = request.target,
+            encodedBytes = cachedBytes,
+            length = cachedBytes.size,
+            preparedKey = preparedKey,
+          )
+        }
+      }
+
+      // Fast Path 2 (non-URL): zero-decode passthrough for upright exact-display-size JPEG/PNG
+      // from FILE_PATH, BYTES, or single-open CONTENT_URI.
+      if (request.source.kind == WallpaperSourceKindData.CONTENT_URI) {
+        val afd = openedContentAfd
+        if (afd != null) {
+          val passthrough = tryExactMatchPassthroughDescriptor(
+            afd = afd,
             targetWidth = targetWidth,
             targetHeight = targetHeight,
-            fingerprint = urlPayload.contentFingerprint,
-            copyForCache = false,
+            scaleMode = request.scaleMode,
+            fdFingerprint = sourceFingerprint,
           )
-          if (urlPassthrough != null) {
-            sourceLoader.cacheVerifiedUrlPayload(urlPayload)
-            WallpaperFastCache.putPreparedStream(urlKey, urlPassthrough, appContext)
+          if (passthrough != null) {
+            val effectiveKey = passthrough.preparedKey ?: preparedKey
+            if (effectiveKey != null) {
+              WallpaperFastCache.putPreparedStream(effectiveKey, passthrough.cacheableBytes(), appContext)
+            }
             return applyPreparedStream(
               target = request.target,
-              encodedBytes = urlPassthrough,
-              length = urlPassthrough.size,
-              preparedKey = urlKey,
+              encodedBytes = passthrough.bytes,
+              length = passthrough.bytes.size,
+              preparedKey = effectiveKey,
             )
           }
         }
-        sourceLoader.decodeResolvedUrlPayload(urlPayload, targetWidth, targetHeight, request.scaleMode)
-      } else {
-        sourceLoader.loadWithMetadata(
+      } else if (request.source.kind != WallpaperSourceKindData.URL) {
+        val passthrough = tryExactMatchPassthrough(
           source = request.source,
           targetWidth = targetWidth,
           targetHeight = targetHeight,
           scaleMode = request.scaleMode,
+          initialFingerprint = sourceFingerprint,
         )
-      }
-
-      sourceBitmap = loaded.bitmap
-      if (preparedKey == null && loaded.contentFingerprint != null) {
-        val loadedKey = preparedCacheKey(loaded.contentFingerprint, targetWidth, targetHeight, request.scaleMode)
-        preparedKey = loadedKey
-        if (isTargetAlreadyApplied(request.target, loadedKey)) {
-          sourceBitmap.recycleOwned()
-          sourceBitmap = null
-          return OperationResultPolicy.applied(request.target)
-        }
-        val cachedPrepared = WallpaperFastCache.getPreparedStream(appContext, loadedKey)
-        if (cachedPrepared != null) {
-          sourceBitmap.recycleOwned()
-          sourceBitmap = null
+        if (passthrough != null) {
+          val effectiveKey = passthrough.preparedKey ?: preparedKey
+          if (effectiveKey != null) {
+            WallpaperFastCache.putPreparedStream(effectiveKey, passthrough.cacheableBytes(), appContext)
+          }
           return applyPreparedStream(
             target = request.target,
-            encodedBytes = cachedPrepared,
-            length = cachedPrepared.size,
-            preparedKey = loadedKey,
+            encodedBytes = passthrough.bytes,
+            length = passthrough.bytes.size,
+            preparedKey = effectiveKey,
           )
         }
       }
 
-      transformedBitmap = BitmapTransformer.transform(
-        bitmap = sourceBitmap,
-        mode = request.scaleMode,
-        targetWidth = targetWidth,
-        targetHeight = targetHeight,
-      )
-      // Use fast NEON JPEG Q95 for opaque bitmaps (10-18 ms, ~200 KB vs 150-400 ms, 4-6 MB PNG)
-      // and lossless PNG only when the transformed bitmap actually has alpha transparency.
-      val useLosslessPng = transformedBitmap.hasAlpha()
-      val compressFormat = if (useLosslessPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-      val compressQuality = if (useLosslessPng) 100 else JPEG_ENCODE_QUALITY
-      val encodedStream = DirectByteArrayOutputStream(ENCODED_STREAM_INITIAL_BYTES)
-      val compressed = transformedBitmap.compress(
-        compressFormat,
-        compressQuality,
-        encodedStream,
-      )
-      // Recycle bitmaps immediately before acquiring the mutation lock / invoking WallpaperManager IPC.
-      transformedBitmap.recycleOwned(except = sourceBitmap)
-      transformedBitmap = null
-      sourceBitmap.recycleOwned()
-      sourceBitmap = null
+      // Fast Path 3: fetch URL (if URL) and re-check Fast Paths 0, 1, 2 BEFORE decoding pixels;
+      // otherwise target-aware decode + transform + encode once outside wallpaperMutationLock.
+      var sourceBitmap: Bitmap? = null
+      var transformedBitmap: Bitmap? = null
+      return try {
+        val loaded = if (request.source.kind == WallpaperSourceKindData.URL) {
+          val rawUrl = request.source.url?.takeIf { it.isNotBlank() }
+            ?: throw WallpaperSourceException(WallpaperSourceLoader.ERROR_INVALID_SOURCE, "A wallpaper URL is required.")
+          val urlPayload = sourceLoader.resolveUrlPayload(rawUrl)
+          if (urlPayload is WallpaperSourceLoader.ResolvedUrlPayload.InMemory) {
+            val urlKey = preparedCacheKey(urlPayload.contentFingerprint, targetWidth, targetHeight, request.scaleMode)
+            preparedKey = urlKey
+            if (isTargetAlreadyApplied(request.target, urlKey)) {
+              sourceLoader.cacheVerifiedUrlPayload(urlPayload)
+              return OperationResultPolicy.applied(request.target)
+            }
+            val cachedPrepared = WallpaperFastCache.getPreparedStream(appContext, urlKey)
+            if (cachedPrepared != null) {
+              sourceLoader.cacheVerifiedUrlPayload(urlPayload)
+              return applyPreparedStream(
+                target = request.target,
+                encodedBytes = cachedPrepared,
+                length = cachedPrepared.size,
+                preparedKey = urlKey,
+              )
+            }
+            val urlPassthrough = tryExactMatchPassthroughBytes(
+              bytes = urlPayload.bytes,
+              targetWidth = targetWidth,
+              targetHeight = targetHeight,
+              fingerprint = urlPayload.contentFingerprint,
+              copyForCache = false,
+            )
+            if (urlPassthrough != null) {
+              sourceLoader.cacheVerifiedUrlPayload(urlPayload)
+              WallpaperFastCache.putPreparedStream(urlKey, urlPassthrough, appContext)
+              return applyPreparedStream(
+                target = request.target,
+                encodedBytes = urlPassthrough,
+                length = urlPassthrough.size,
+                preparedKey = urlKey,
+              )
+            }
+          }
+          sourceLoader.decodeResolvedUrlPayload(urlPayload, targetWidth, targetHeight, request.scaleMode)
+        } else if (openedContentUri != null && openedContentAfd != null) {
+          val handoffAfd = openedContentAfd
+          openedContentAfd = null
+          sourceLoader.decodeContentUriFromDescriptor(
+            uri = openedContentUri,
+            afd = handoffAfd,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight,
+            scaleMode = request.scaleMode,
+          )
+        } else {
+          sourceLoader.loadWithMetadata(
+            source = request.source,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight,
+            scaleMode = request.scaleMode,
+          )
+        }
 
-      if (!compressed || encodedStream.size() == 0) {
-        throw IOException("Unable to encode the transformed wallpaper bitmap.")
+        sourceBitmap = loaded.bitmap
+        if (preparedKey == null && loaded.contentFingerprint != null) {
+          val loadedKey = preparedCacheKey(loaded.contentFingerprint, targetWidth, targetHeight, request.scaleMode)
+          preparedKey = loadedKey
+          if (isTargetAlreadyApplied(request.target, loadedKey)) {
+            sourceBitmap.recycleOwned()
+            sourceBitmap = null
+            return OperationResultPolicy.applied(request.target)
+          }
+          val cachedPrepared = WallpaperFastCache.getPreparedStream(appContext, loadedKey)
+          if (cachedPrepared != null) {
+            sourceBitmap.recycleOwned()
+            sourceBitmap = null
+            return applyPreparedStream(
+              target = request.target,
+              encodedBytes = cachedPrepared,
+              length = cachedPrepared.size,
+              preparedKey = loadedKey,
+            )
+          }
+        }
+
+        transformedBitmap = BitmapTransformer.transform(
+          bitmap = sourceBitmap,
+          mode = request.scaleMode,
+          targetWidth = targetWidth,
+          targetHeight = targetHeight,
+        )
+        // Preserve lossless PNG encoding for PNG sources or bitmaps with alpha, and use fast NEON
+        // JPEG Q95 encoding for opaque photographic sources (JPEG/WebP/HEIF).
+        val useLosslessPng = shouldEncodeLosslessPng(loaded.sourceMimeType, transformedBitmap.hasAlpha())
+        val compressFormat = if (useLosslessPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+        val compressQuality = if (useLosslessPng) 100 else JPEG_ENCODE_QUALITY
+        val encodedStream = DirectByteArrayOutputStream(ENCODED_STREAM_INITIAL_BYTES)
+        val compressed = transformedBitmap.compress(
+          compressFormat,
+          compressQuality,
+          encodedStream,
+        )
+        // Recycle bitmaps immediately before acquiring the mutation lock / invoking WallpaperManager IPC.
+        transformedBitmap.recycleOwned(except = sourceBitmap)
+        transformedBitmap = null
+        sourceBitmap.recycleOwned()
+        sourceBitmap = null
+
+        if (!compressed || encodedStream.size() == 0) {
+          throw IOException("Unable to encode the transformed wallpaper bitmap.")
+        }
+        val encodedBytes: ByteArray
+        val encodedLength: Int
+        if (preparedKey != null) {
+          encodedBytes = encodedStream.toExactByteArray()
+          encodedLength = encodedBytes.size
+          WallpaperFastCache.putPreparedStream(preparedKey, encodedBytes, appContext)
+        } else {
+          encodedBytes = encodedStream.rawBuffer()
+          encodedLength = encodedStream.size()
+        }
+        applyPreparedStream(
+          target = request.target,
+          encodedBytes = encodedBytes,
+          length = encodedLength,
+          preparedKey = preparedKey,
+        )
+      } catch (error: WallpaperSourceException) {
+        OperationResultPolicy.failed(
+          request.target,
+          code = error.code,
+          message = error.message ?: "Unable to load the wallpaper source.",
+        )
+      } catch (error: SecurityException) {
+        OperationResultPolicy.failed(
+          request.target,
+          code = ERROR_PERMISSION_DENIED,
+          message = "Permission to set the wallpaper was denied.",
+          details = error.message,
+        )
+      } catch (_: OutOfMemoryError) {
+        WallpaperFastCache.evictMemoryCaches()
+        OperationResultPolicy.failed(
+          request.target,
+          code = ERROR_OUT_OF_MEMORY,
+          message = "The wallpaper image could not be transformed within available memory.",
+        )
+      } catch (error: Exception) {
+        OperationResultPolicy.failed(
+          request.target,
+          code = ERROR_WALLPAPER_APPLY_FAILED,
+          message = "Unable to apply the static wallpaper.",
+          details = error.message,
+        )
+      } finally {
+        transformedBitmap.recycleOwned(except = sourceBitmap)
+        sourceBitmap.recycleOwned()
       }
-      val encodedBytes: ByteArray
-      val encodedLength: Int
-      if (preparedKey != null) {
-        encodedBytes = encodedStream.toExactByteArray()
-        encodedLength = encodedBytes.size
-        WallpaperFastCache.putPreparedStream(preparedKey, encodedBytes, appContext)
-      } else {
-        encodedBytes = encodedStream.rawBuffer()
-        encodedLength = encodedStream.size()
-      }
-      applyPreparedStream(
-        target = request.target,
-        encodedBytes = encodedBytes,
-        length = encodedLength,
-        preparedKey = preparedKey,
-      )
-    } catch (error: WallpaperSourceException) {
-      OperationResultPolicy.failed(
-        request.target,
-        code = error.code,
-        message = error.message ?: "Unable to load the wallpaper source.",
-      )
-    } catch (error: SecurityException) {
-      OperationResultPolicy.failed(
-        request.target,
-        code = ERROR_PERMISSION_DENIED,
-        message = "Permission to set the wallpaper was denied.",
-        details = error.message,
-      )
-    } catch (_: OutOfMemoryError) {
-      WallpaperFastCache.evictMemoryCaches()
-      OperationResultPolicy.failed(
-        request.target,
-        code = ERROR_OUT_OF_MEMORY,
-        message = "The wallpaper image could not be transformed within available memory.",
-      )
-    } catch (error: Exception) {
-      OperationResultPolicy.failed(
-        request.target,
-        code = ERROR_WALLPAPER_APPLY_FAILED,
-        message = "Unable to apply the static wallpaper.",
-        details = error.message,
-      )
     } finally {
-      transformedBitmap.recycleOwned(except = sourceBitmap)
-      sourceBitmap.recycleOwned()
+      openedContentAfd?.let { afd -> runCatching { afd.close() } }
     }
   }
 
@@ -693,6 +769,64 @@ class StaticWallpaperEngine(
     }
   }
 
+  private fun tryExactMatchPassthroughDescriptor(
+    afd: AssetFileDescriptor,
+    targetWidth: Int,
+    targetHeight: Int,
+    scaleMode: WallpaperScaleModeData,
+    fdFingerprint: String?,
+  ): PassthroughResult? {
+    if (targetWidth.toLong() * targetHeight.toLong() > sourceLoader.maxDecodedPixels) {
+      return null
+    }
+    return try {
+      val length = sourceLoader.descriptorLength(afd)
+      if (length !in 1L..sourceLoader.maxEncodedBytes || length > MAX_PASSTHROUGH_CONTENT_URI_BYTES) {
+        return null
+      }
+      val fd = afd.fileDescriptor
+      // Seek to startOffset and check bounds on the FD without closing afd so callers can still
+      // hand the same AssetFileDescriptor to ImageDecoder on passthrough miss.
+      Os.lseek(fd, afd.startOffset, OsConstants.SEEK_SET)
+      val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFileDescriptor(fd, null, opts)
+      val mime = opts.outMimeType
+      if (
+        (mime != MIME_JPEG && mime != MIME_PNG) ||
+        opts.outWidth != targetWidth ||
+        opts.outHeight != targetHeight
+      ) {
+        return null
+      }
+      Os.lseek(fd, afd.startOffset, OsConstants.SEEK_SET)
+      val exactLen = length.toInt()
+      val bytes = ByteArray(exactLen)
+      var offset = 0
+      while (offset < exactLen) {
+        val read = Os.read(fd, bytes, offset, exactLen - offset)
+        if (read <= 0) break
+        offset += read
+      }
+      if (offset != exactLen) {
+        return null
+      }
+      val verified = tryExactMatchPassthroughBytes(
+        bytes = bytes,
+        targetWidth = targetWidth,
+        targetHeight = targetHeight,
+        fingerprint = fdFingerprint,
+        copyForCache = false,
+      ) ?: return null
+      PassthroughResult(
+        bytes = verified,
+        preparedKey = fdFingerprint?.let { preparedCacheKey(it, targetWidth, targetHeight, scaleMode) },
+        needsDefensiveCopyForCache = false,
+      )
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
   private fun tryExactMatchPassthroughContentUri(
     rawUri: String,
     targetWidth: Int,
@@ -825,13 +959,7 @@ class StaticWallpaperEngine(
       inPreferredConfig = Bitmap.Config.RGB_565
     }
     val probe = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, probeOpts) ?: return false
-    val isNonSrgbWideOrCmyk = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-      probeOpts.outColorSpace != null &&
-      probeOpts.outColorSpace?.model != ColorSpace.Model.RGB
     probe.recycle()
-    if (isNonSrgbWideOrCmyk) {
-      return false
-    }
     if (fingerprint != null) {
       WallpaperFastCache.markPassthroughVerified(fingerprint)
     }
@@ -1109,6 +1237,13 @@ class StaticWallpaperEngine(
     const val ERROR_SYSTEM_UI_FAILED = "system-ui-failed"
 
     /**
+     * Preserves lossless PNG encoding for PNG sources or any bitmap with alpha transparency,
+     * while encoding opaque photographic sources (JPEG/WebP/HEIF) via fast NEON JPEG Q95.
+     */
+    internal fun shouldEncodeLosslessPng(sourceMimeType: String?, hasAlpha: Boolean): Boolean =
+      sourceMimeType.equals(MIME_PNG, ignoreCase = true) || hasAlpha
+
+    /**
      * Android resolves the crop intent by the URI's MIME type, so an unreadable URI or a non-image
      * type would otherwise fail as a generic "unable to open the cropper".
      */
@@ -1150,13 +1285,14 @@ class StaticWallpaperEngine(
     }
 
     /**
-     * Scans JPEG markers for a Start-Of-Frame segment declaring 4 color components (CMYK/YCCK),
-     * which older Android `WallpaperManagerService` builds misrender.
+     * Scans JPEG markers past arbitrarily large APP0–APP15/ICC/XMP/MPF/COM segments for a
+     * Start-Of-Frame segment declaring 4 color components (CMYK/YCCK), which older Android
+     * `WallpaperManagerService` builds misrender.
      */
     internal fun hasCmykSofMarker(bytes: ByteArray): Boolean {
       if (bytes.size < 4 || bytes[0] != 0xFF.toByte() || bytes[1] != 0xD8.toByte()) return false
       var pos = 2
-      val limit = minOf(bytes.size, 64 * 1024)
+      val limit = bytes.size
       while (pos + 3 < limit) {
         if (bytes[pos] != 0xFF.toByte()) return false
         while (pos < limit && bytes[pos] == 0xFF.toByte()) pos++
@@ -1172,7 +1308,7 @@ class StaticWallpaperEngine(
         }
         if (pos + 1 >= limit) return false
         val segLen = ((bytes[pos].toInt() and 0xFF) shl 8) or (bytes[pos + 1].toInt() and 0xFF)
-        if (segLen < 2 || pos + segLen > bytes.size) return false
+        if (segLen < 2 || pos + segLen > limit) return false
         val isSof = (marker in 0xC0..0xC3) ||
           (marker in 0xC5..0xC7) ||
           (marker in 0xC9..0xCB) ||

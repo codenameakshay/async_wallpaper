@@ -20,11 +20,25 @@ internal object DailyScheduleMath {
   private const val DST_SAMPLE_STEP_MS = 6L * HOUR_MS
   private const val MAX_LUT_ENTRIES = 127
 
-  /** Immutable list of entry minutes carrying a precomputed 1440-byte O(1) minute-to-owner LUT. */
+  /** Immutable list of entry minutes carrying a precomputed 1440-byte O(1) minute-to-owner LUT and sorted search index. */
   internal class ImmutableScheduleMinutes(
     private val values: IntArray,
     val ownerLut: ByteArray?,
   ) : AbstractList<Int>(), RandomAccess {
+    val sortedMinutes: IntArray
+    val sortedOriginalIndices: IntArray
+
+    init {
+      val n = values.size
+      val order = Array(n) { it }
+      java.util.Arrays.sort(order) { a, b ->
+        val cmp = values[a].compareTo(values[b])
+        if (cmp != 0) cmp else a.compareTo(b)
+      }
+      sortedMinutes = IntArray(n) { values[order[it]] }
+      sortedOriginalIndices = IntArray(n) { order[it] }
+    }
+
     override val size: Int
       get() = values.size
 
@@ -130,6 +144,37 @@ internal object DailyScheduleMath {
     val offsetNow = fastOffset(timeZone, floorMin)
     val localNow = localMinuteOfDay(floorMin, offsetNow)
 
+    // Fast O(log N) binary-search path for immutable schedules (StoredDailySchedule).
+    if (minutes is ImmutableScheduleMinutes && minutes.ownerLut != null) {
+      val owner = minutes.ownerLut[localNow].toInt() and 0xFF
+      val sorted = minutes.sortedMinutes
+      val indices = minutes.sortedOriginalIndices
+      // Find first index in sortedMinutes strictly greater than localNow.
+      var lo = 0
+      var hi = sorted.size
+      while (lo < hi) {
+        val mid = (lo + hi) ushr 1
+        if (sorted[mid] <= localNow) lo = mid + 1 else hi = mid
+      }
+      val nextPos = if (lo < sorted.size) lo else 0
+      val nextMinute = sorted[nextPos]
+      val nextIndex = indices[nextPos]
+      if (nextIndex != owner) {
+        val deltaMinutes = if (nextMinute > localNow) {
+          nextMinute - localNow
+        } else {
+          nextMinute - localNow + MINUTES_PER_DAY
+        }
+        if (deltaMinutes in 1..MINUTES_PER_DAY) {
+          val candidate = floorMin + deltaMinutes * MINUTE_MS
+          if (hasConstantOffset(timeZone, floorMin, candidate, offsetNow)) {
+            return candidate
+          }
+        }
+      }
+      return scanNextSwitchDst(minutes, floorMin, owner, timeZone)
+    }
+
     // Single fused pass computes owner, smallest minute, and smallest minute strictly after localNow.
     var owner = -1
     var ownerMinute = Int.MIN_VALUE
@@ -195,6 +240,15 @@ internal object DailyScheduleMath {
       }
     }
 
+    return scanNextSwitchDst(minutes, floorMin, owner, timeZone)
+  }
+
+  private fun scanNextSwitchDst(
+    minutes: List<Int>,
+    floorMin: Long,
+    owner: Int,
+    timeZone: TimeZone,
+  ): Long? {
     // DST transition window or non-standard input: step in 1-hour chunks where offset is constant
     // and no schedule entry triggers a switch, falling back to exact minute scan inside any hour
     // containing a DST transition or candidate switch.
@@ -252,28 +306,32 @@ internal object DailyScheduleMath {
   }
 
   private class HourlyOffsetCache(
-    val zone: TimeZone,
+    val zoneId: String,
     val rawOffset: Int,
+    val usesDst: Boolean,
     val hourBucket: Long,
     val offsetMs: Int,
   )
 
-  // Tiny 2-slot lock-free cache for verified constant-offset 1-hour buckets.
+  // Tiny 2-slot lock-free cache keyed by (zoneId, rawOffset, useDaylightTime, hourBucket) so
+  // cloned TimeZone.getDefault() instances still hit on every call.
   @Volatile
   private var offsetCacheA: HourlyOffsetCache? = null
 
   @Volatile
   private var offsetCacheB: HourlyOffsetCache? = null
 
-  private fun fastOffset(timeZone: TimeZone, epochMs: Long): Int {
+  internal fun fastOffset(timeZone: TimeZone, epochMs: Long): Int {
     val bucket = Math.floorDiv(epochMs, HOUR_MS)
+    val id = timeZone.id
     val raw = timeZone.rawOffset
+    val dst = timeZone.useDaylightTime()
     val a = offsetCacheA
-    if (a != null && a.zone === timeZone && a.rawOffset == raw && a.hourBucket == bucket) {
+    if (a != null && a.hourBucket == bucket && a.rawOffset == raw && a.usesDst == dst && a.zoneId == id) {
       return a.offsetMs
     }
     val b = offsetCacheB
-    if (b != null && b.zone === timeZone && b.rawOffset == raw && b.hourBucket == bucket) {
+    if (b != null && b.hourBucket == bucket && b.rawOffset == raw && b.usesDst == dst && b.zoneId == id) {
       return b.offsetMs
     }
     val offset = timeZone.getOffset(epochMs)
@@ -284,8 +342,8 @@ internal object DailyScheduleMath {
       timeZone.getOffset(bucketMid) == offset &&
       timeZone.getOffset(bucketEnd) == offset
     ) {
-      val entry = HourlyOffsetCache(timeZone, raw, bucket, offset)
-      if (a == null || a.zone === timeZone) {
+      val entry = HourlyOffsetCache(id, raw, dst, bucket, offset)
+      if (a == null || (a.zoneId == id && a.rawOffset == raw && a.usesDst == dst)) {
         offsetCacheA = entry
       } else {
         offsetCacheB = entry

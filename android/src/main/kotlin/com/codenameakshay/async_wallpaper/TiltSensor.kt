@@ -26,26 +26,28 @@ internal class TiltSensor(
   val tracker = TiltTracker()
 
   /** Registers while [active] is true and unregisters otherwise. Without a sensor the tilt stays (0, 0). */
-  fun setActive(active: Boolean) = synchronized(sensorLock) {
-    if (active == registered) {
-      return
-    }
-    val currentManager = manager ?: return
-    val currentSensor = sensor ?: return
-    if (active) {
-      tracker.reset()
-      registered = runCatching {
-        currentManager.registerListener(
-          this,
-          currentSensor,
-          samplingPeriodUs,
-          samplingPeriodUs,
-          handler,
-        )
-      }.getOrDefault(false)
-    } else {
-      runCatching { currentManager.unregisterListener(this) }
-      registered = false
+  fun setActive(active: Boolean) {
+    synchronized(sensorLock) {
+      if (active == registered) {
+        return
+      }
+      val currentManager = manager ?: return
+      val currentSensor = sensor ?: return
+      if (active) {
+        tracker.reset()
+        registered = runCatching {
+          currentManager.registerListener(
+            this,
+            currentSensor,
+            samplingPeriodUs,
+            samplingPeriodUs,
+            handler,
+          )
+        }.getOrDefault(false)
+      } else {
+        runCatching { currentManager.unregisterListener(this) }
+        registered = false
+      }
     }
   }
 

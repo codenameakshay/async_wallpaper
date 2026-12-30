@@ -131,8 +131,16 @@ internal object WallpaperRotationScheduler {
     return operations
   }
 
-  internal fun await(operations: List<Operation>) {
-    operations.forEach { it.result.get() }
+  internal fun await(operations: List<Operation>, timeoutMillis: Long? = null) {
+    if (timeoutMillis == null) {
+      operations.forEach { it.result.get() }
+      return
+    }
+    val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+    operations.forEach { op ->
+      val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(1L)
+      op.result.get(remainingMs, TimeUnit.MILLISECONDS)
+    }
   }
 
   /** Enqueues receiver work with enough identity to discard it after a config replacement. */

@@ -358,14 +358,23 @@ class ChaosReliabilityTortureTest {
     )
 
     // Schedule hitting midnight, 01:30, 02:15 (spring-forward gap hour), 02:45, 03:00, noon, 23:45
+    val plainMinutes = listOf(0, 90, 135, 165, 180, 720, 1425)
     val scheduleMinutes = DailyScheduleMath.asImmutableMinutes(
-      listOf(0, 90, 135, 165, 180, 720, 1425).map { DailyScheduleEntry(it, "/entry_$it.jpg") },
+      plainMinutes.map { DailyScheduleEntry(it, "/entry_$it.jpg") },
     )
 
     for (tz in timeZones) {
       for (nowMs in sampleInstants) {
-        // 1. Verify DailyScheduleMath.nextSwitchMs against brute-force minute-by-minute oracle
-        val expectedNext = referenceNextSwitchMs(scheduleMinutes, nowMs, tz)
+        // 1. Verify DailyScheduleMath.ownerIndexAt and nextSwitchMs against independent Calendar oracle
+        val expectedOwnerNow = referenceOwnerIndexAt(plainMinutes, nowMs, tz)
+        val ownerNow = DailyScheduleMath.ownerIndexAt(scheduleMinutes, nowMs, tz)
+        assertEquals(
+          "DailyScheduleMath.ownerIndexAt mismatch for tz=${tz.id} now=$nowMs",
+          expectedOwnerNow,
+          ownerNow,
+        )
+
+        val expectedNext = referenceNextSwitchMs(plainMinutes, nowMs, tz)
         val actualNext = DailyScheduleMath.nextSwitchMs(scheduleMinutes, nowMs, tz)
         assertEquals(
           "DailyScheduleMath.nextSwitchMs mismatch for tz=${tz.id} now=$nowMs",
@@ -376,8 +385,13 @@ class ChaosReliabilityTortureTest {
         val next = actualNext!!
         assertTrue("nextSwitch must be strictly after nowMs", next > nowMs)
         assertEquals("nextSwitch must align to whole minute", 0L, Math.floorMod(next, 60_000L))
-        val ownerNow = DailyScheduleMath.ownerIndexAt(scheduleMinutes, nowMs, tz)
+        val expectedOwnerNext = referenceOwnerIndexAt(plainMinutes, next, tz)
         val ownerNext = DailyScheduleMath.ownerIndexAt(scheduleMinutes, next, tz)
+        assertEquals(
+          "DailyScheduleMath.ownerIndexAt(next) mismatch for tz=${tz.id} next=$next",
+          expectedOwnerNext,
+          ownerNext,
+        )
         assertTrue("Owner must change at nextSwitch for tz=${tz.id}", ownerNow != ownerNext)
 
         // 2. Verify WallpaperRotationScheduleMath.nextStartOfWindowMillis against Calendar oracle
@@ -662,12 +676,34 @@ class ChaosReliabilityTortureTest {
     return cal.timeInMillis
   }
 
-  private fun referenceNextSwitchMs(minutes: List<Int>, nowMs: Long, tz: TimeZone): Long? {
+  private fun referenceOwnerIndexAt(plainMinutes: List<Int>, epochMs: Long, tz: TimeZone): Int {
+    val cal = Calendar.getInstance(tz, Locale.US)
+    cal.timeInMillis = epochMs
+    val minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+    var bestIdx = -1
+    var bestMin = Int.MIN_VALUE
+    var maxIdx = 0
+    var maxMin = Int.MIN_VALUE
+    for (i in 0 until plainMinutes.size) {
+      val m = plainMinutes[i]
+      if (m > maxMin) {
+        maxMin = m
+        maxIdx = i
+      }
+      if (m <= minuteOfDay && (bestIdx == -1 || m > bestMin)) {
+        bestIdx = i
+        bestMin = m
+      }
+    }
+    return if (bestIdx != -1) bestIdx else maxIdx
+  }
+
+  private fun referenceNextSwitchMs(plainMinutes: List<Int>, nowMs: Long, tz: TimeZone): Long? {
     val floorMin = Math.floorDiv(nowMs, 60_000L) * 60_000L
-    val ownerNow = DailyScheduleMath.ownerIndexAt(minutes, floorMin, tz)
+    val ownerNow = referenceOwnerIndexAt(plainMinutes, floorMin, tz)
     var candidate = floorMin + 60_000L
-    for (step in 0 until 3 * DailyScheduleMath.MINUTES_PER_DAY) {
-      if (DailyScheduleMath.ownerIndexAt(minutes, candidate, tz) != ownerNow) {
+    for (step in 0 until 3 * 1440) {
+      if (referenceOwnerIndexAt(plainMinutes, candidate, tz) != ownerNow) {
         return candidate
       }
       candidate += 60_000L

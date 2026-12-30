@@ -145,7 +145,7 @@ class AtomicFileReplacementTest {
 
   @Test
   fun `player setup must read the video and scale mode from one replacement snapshot`() {
-    val active = writeFile(VideoWallpaperRepository.ACTIVE_VIDEO_FILE_NAME, "previous-video")
+    writeFile(VideoWallpaperRepository.ACTIVE_VIDEO_FILE_NAME, "previous-video")
     writeFile(VideoWallpaperRepository.PENDING_VIDEO_FILE_NAME, "new-video")
     writeFile("file.mp4.scale-mode", VideoWallpaperScaleMode.FIT_CENTER.name)
     val repository = VideoWallpaperRepository(directory, acceptingValidator(), HostFileSystem)
@@ -163,7 +163,7 @@ class AtomicFileReplacementTest {
 
   @Test
   fun `fresh repository recovers the prior mode after death between sidecar and video renames`() {
-    val active = writeFile(VideoWallpaperRepository.ACTIVE_VIDEO_FILE_NAME, "previous-video")
+    writeFile(VideoWallpaperRepository.ACTIVE_VIDEO_FILE_NAME, "previous-video")
     writeFile(VideoWallpaperRepository.PENDING_VIDEO_FILE_NAME, "new-video")
     writeFile("file.mp4.scale-mode", VideoWallpaperScaleMode.FIT_CENTER.name)
     val crashSnapshot = File(directory.parentFile, "${directory.name}-crash-snapshot")

@@ -737,7 +737,7 @@ class GlRenderer(
       }
     } catch (error: TextureLoadException) {
       GLES20.glDeleteTextures(ids.size, ids, 0)
-      return Result.Failure(error.code, error.message ?: "Unable to load a wallpaper texture.")
+      return Result.Failure(error.code, error.message)
     } catch (error: IOException) {
       GLES20.glDeleteTextures(ids.size, ids, 0)
       return Result.Failure(ERROR_TEXTURE_SOURCE_UNAVAILABLE, error.message ?: "Unable to open a wallpaper texture.")

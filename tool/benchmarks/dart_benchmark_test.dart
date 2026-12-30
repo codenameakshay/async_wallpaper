@@ -102,6 +102,10 @@ void main() {
       'dev.flutter.pigeon.async_wallpaper.WallpaperApi.getPlatformVersion',
       'Android 15',
     );
+    mockChannel(
+      'dev.flutter.pigeon.async_wallpaper.WallpaperApi.prewarmWallpaper',
+      true,
+    );
 
     final urls100 = List<WallpaperRotationSource>.generate(
       100,
@@ -289,6 +293,26 @@ void main() {
         expect(r.status, WallpaperOperationStatus.previewOpened);
       },
     );
+
+    results['dart_source_bytes_view_16mb_construct_us'] = await benchUs(
+      500,
+      20,
+      () async {
+        final s = WallpaperSource.bytesView(payload16Mb);
+        expect(s.byteLength, payload16Mb.length);
+      },
+    );
+
+    const prewarmReq = StaticWallpaperRequest(
+      source: WallpaperSource.url(
+        'https://cdn.example.com/wallpapers/collection-2026/prewarm_4k.jpg',
+      ),
+      target: WallpaperTarget.home,
+    );
+    results['dart_prewarm_wallpaper_us'] = await benchUs(200, 10, () async {
+      final ok = await AsyncWallpaper.prewarmWallpaper(prewarmReq);
+      expect(ok, isTrue);
+    });
 
     // ignore: avoid_print
     print('DART_BENCHMARK_JSON=${jsonEncode(results)}');

@@ -299,20 +299,23 @@ class VideoWallpaperRepository(
       return PreparedVideo(activeFile, metadata)
     }
 
-    var scaleModeCandidate: File? = null
     try {
       writePromotionJournalLocked()
       val candidate = stageScaleModeLocked(scaleMode)
-      scaleModeCandidate = candidate
-      fileSystem.replaceAtomically(candidate, activeScaleModeFile)
-      scaleModeCandidate = null
+      var scaleModeReplaced = false
+      try {
+        fileSystem.replaceAtomically(candidate, activeScaleModeFile)
+        scaleModeReplaced = true
+      } finally {
+        if (!scaleModeReplaced) {
+          fileSystem.delete(candidate)
+        }
+      }
       // Keep the active video at its canonical path until this final atomic replacement.
       fileSystem.replaceAtomically(pending, activeFile)
     } catch (error: Exception) {
       runCatching { recoverPromotionLocked() }.onFailure(error::addSuppressed)
       throw error
-    } finally {
-      scaleModeCandidate?.let(fileSystem::delete)
     }
     // Journal cleanup cannot undo the committed rename. A later read can use the committed
     // mode while mutations keep the marker as a witness until a repository entry clears it.

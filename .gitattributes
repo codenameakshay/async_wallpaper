@@ -1,0 +1,12 @@
+# Check these out with LF on every OS, including Windows with core.autocrlf=true.
+# CRLF copies break shell scripts and make tool/check_pigeon.sh report false drift.
+*.dart   text eol=lf
+*.sh     text eol=lf
+*.yaml   text eol=lf
+*.yml    text eol=lf
+*.json   text eol=lf
+*.gradle text eol=lf
+*.kts    text eol=lf
+*.kt     text eol=lf
+*.java   text eol=lf
+*.swift  text eol=lf

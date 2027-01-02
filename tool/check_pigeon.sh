@@ -26,25 +26,32 @@ DART_GENERATED_FILE='lib/pigeon_impl_api.dart'
 
 [ -f "$INPUT" ] || die "missing Pigeon input: $INPUT"
 command -v git >/dev/null 2>&1 || die 'git is required to verify tracked outputs'
-[ -f '.dart_tool/package_config.json' ] || die "dependencies are not installed; run 'flutter pub get' from $REPO_ROOT first"
-
 if [ -f '.fvmrc' ] && command -v fvm >/dev/null 2>&1; then
   USE_FVM=1
   DART_LABEL='fvm dart'
+  PUB_GET='fvm flutter pub get'
   fvm dart --version >/dev/null 2>&1 || \
     die "FVM could not run the Dart SDK pinned by .fvmrc; run 'fvm install' first"
 else
   USE_FVM=0
   DART_LABEL='dart'
-  command -v dart >/dev/null 2>&1 || \
-    die 'dart is required; install Flutter and make its Dart SDK available'
+  PUB_GET='flutter pub get'
+  # Prefer the Dart SDK that ships with Flutter over a standalone dart on PATH.
+  FLUTTER_BIN=$(command -v flutter) || \
+    die 'flutter was not found; install Flutter (or FVM) and add it to PATH'
+  DART_BIN="$(dirname "$FLUTTER_BIN")/dart"
+  [ -x "$DART_BIN" ] || DART_BIN=$(command -v dart) || \
+    die "no Dart SDK found next to $FLUTTER_BIN or on PATH"
 fi
+
+[ -f '.dart_tool/package_config.json' ] || \
+  die "dependencies are not fetched; run '$PUB_GET' (not 'dart pub get') in $REPO_ROOT first"
 
 run_dart() {
   if [ "$USE_FVM" -eq 1 ]; then
     fvm dart "$@"
   else
-    dart "$@"
+    "$DART_BIN" "$@"
   fi
 }
 
